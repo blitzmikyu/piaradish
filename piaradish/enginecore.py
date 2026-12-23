@@ -399,7 +399,9 @@ class EngineCore:
     # ------------------------------------------------------------- money
     def money(self, *a):
         if not a:
-            return self.state.ints[IDX_MONEY]
+            r = self.state.ints[IDX_MONEY]
+            self._rec('PiaSystem.money', (), r)
+            return r
         if self.state.frozen:
             return 0
         v = a[0]
@@ -449,7 +451,9 @@ class EngineCore:
 
     def tenderness(self, *a):
         if not a:
-            return self._stat(IDX_TENDERNESS)
+            r = self._stat(IDX_TENDERNESS)
+            self._rec('PiaSystem.tenderness', (), r)
+            return r
         self._set_stat(IDX_TENDERNESS, 'PiaSystem.tenderness=', a[0])
 
     def addTenderness(self, d):
@@ -457,7 +461,9 @@ class EngineCore:
 
     def style(self, *a):
         if not a:
-            return self._stat(IDX_STYLE)
+            r = self._stat(IDX_STYLE)
+            self._rec('PiaSystem.style', (), r)
+            return r
         self._set_stat(IDX_STYLE, 'PiaSystem.style=', a[0])
 
     def addStyle(self, d):
@@ -465,7 +471,9 @@ class EngineCore:
 
     def guts(self, *a):
         if not a:
-            return self._stat(IDX_GUTS)
+            r = self._stat(IDX_GUTS)
+            self._rec('PiaSystem.guts', (), r)
+            return r
         self._set_stat(IDX_GUTS, 'PiaSystem.guts=', a[0])
 
     def addGuts(self, d):
@@ -473,7 +481,9 @@ class EngineCore:
 
     def scholastic(self, *a):
         if not a:
-            return self._stat(IDX_SCHOLASTIC)
+            r = self._stat(IDX_SCHOLASTIC)
+            self._rec('PiaSystem.scholastic', (), r)
+            return r
         self._set_stat(IDX_SCHOLASTIC, 'PiaSystem.scholastic=', a[0])
 
     def addScholastic(self, d):
@@ -481,7 +491,9 @@ class EngineCore:
 
     def strength(self, *a):
         if not a:
-            return self._stat(IDX_STRENGTH)
+            r = self._stat(IDX_STRENGTH)
+            self._rec('PiaSystem.strength', (), r)
+            return r
         self._set_stat(IDX_STRENGTH, 'PiaSystem.strength=', a[0])
 
     def addStrength(self, d):
@@ -489,7 +501,9 @@ class EngineCore:
 
     def notoriety(self, *a):
         if not a:
-            return self._stat(IDX_NOTORIETY)
+            r = self._stat(IDX_NOTORIETY)
+            self._rec('PiaSystem.notoriety', (), r)
+            return r
         self._set_stat(IDX_NOTORIETY, 'PiaSystem.notoriety=', a[0])
 
     def addNotoriety(self, d):
@@ -497,7 +511,9 @@ class EngineCore:
 
     def condition(self, *a):
         if not a:
-            return self._stat(IDX_CONDITION)
+            r = self._stat(IDX_CONDITION)
+            self._rec('PiaSystem.condition', (), r)
+            return r
         self._set_stat(IDX_CONDITION, 'PiaSystem.condition=', a[0])
 
     def addCondition(self, d):
@@ -507,9 +523,9 @@ class EngineCore:
     def love(self, *a):
         if len(a) == 1:
             chara = a[0]
-            if 1 <= chara <= 10:
-                return self.state.ints[love_index(chara)]
-            return 0
+            r = self.state.ints[love_index(chara)] if 1 <= chara <= 10 else 0
+            self._rec('PiaSystem.love', a, r)
+            return r
         chara, val = a
         if self.state.frozen:
             return

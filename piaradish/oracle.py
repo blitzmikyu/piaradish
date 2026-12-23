@@ -458,7 +458,75 @@ class Oracle:
             ret = self._semantic_answer(name, args)
         else:
             ret = self.answers.get(name, self.answers.get('*', 0))
+        # semantic state effects: calls that mutate engine-visible memory
+        # must mutate the oracle's ints[] image too, or later state queries
+        # compare executor-truth against oracle-amnesia.  chipAnime's time
+        # advancement is the dominant case (work-shift scenes branch on
+        # job/love after the time-lapse; without this the oracle sits at
+        # morning time while the executor correctly reaches evening).
+        if self.semantic_queries:
+            self._semantic_effect(name, args)
         self._do_skip(mu, retbytes, ret)
+
+    def _semantic_effect(self, name, args):
+        """State mutations mirrored into oracle ints[] memory (semantic mode)."""
+        base = CTX_BASE + INTS_OFF
+
+        def wi(idx, val):
+            self.w32(base + 4 * idx, val & 0xffffffff)
+
+        def signed(a):
+            return a - (1 << 32) if a >= 0x80000000 else a
+
+        meth = name.split('.', 1)[-1]
+        cargs = [signed(a) for a in args]
+        if meth == 'chipAnime' and len(cargs) >= 5:
+            # (name, h1, m1, h2, m2, ...): the time-lapse ends at h2:m2
+            h2, m2 = cargs[3], cargs[4]
+            if 0 <= h2 < 48 and 0 <= m2 < 120:
+                wi(0x20, h2 % 24)
+                wi(0x21, m2 % 60)
+        elif meth == 'setTime' and len(cargs) >= 3:
+            hour, minute, flag = cargs[0] % 24, cargs[1] % 60, cargs[2]
+            if flag:
+                wi(0x20, hour)
+                wi(0x21, minute)
+        elif meth == 'setDate' and len(cargs) >= 2:
+            wi(0x1e, cargs[0])
+            wi(0x1f, cargs[1])
+        elif meth == 'setDateTime' and len(cargs) >= 4:
+            wi(0x1e, cargs[0])
+            wi(0x1f, cargs[1])
+            wi(0x20, cargs[2] % 24)
+            wi(0x21, cargs[3] % 60)
+        elif meth == 'forwardTime' and len(cargs) >= 2 and cargs[1]:
+            cur_h = self.r32(base + 4 * 0x20)
+            cur_m = self.r32(base + 4 * 0x21)
+            total = cur_m + cargs[0]
+            carry = int(total / 60)
+            wi(0x20, (cur_h + carry) % 24)
+            wi(0x21, total - carry * 60)
+        elif meth == 'addLove' and len(cargs) >= 2:
+            from .enginecore import love_index, LOVE_CLAMP
+            c = cargs[0]
+            if 1 <= c <= 10:
+                cur = self.r32(base + 4 * love_index(c))
+                v = cur + cargs[1]
+                v = max(0, min(LOVE_CLAMP, v))
+                wi(love_index(c), v)
+        elif meth in ('addTenderness', 'addStyle', 'addGuts', 'addScholastic',
+                      'addStrength', 'addNotoriety', 'addCondition') and cargs:
+            idx = {'addStyle': 0x32, 'addTenderness': 0x33, 'addGuts': 0x34,
+                   'addScholastic': 0x35, 'addStrength': 0x36, 'addNotoriety': 0x37,
+                   'addCondition': 0x38}[meth]
+            cur = self.r32(base + 4 * idx)
+            wi(idx, min(0x78, cur + cargs[0]))
+        elif meth == 'addMoney' and cargs:
+            cur = self.r32(base + 4 * 0x28)
+            wi(0x28, max(0, min(0x1869f, cur + cargs[0])))
+        elif meth == 'actionClear':
+            for idx in (0x82, 0x72, 0x71, 0x70, 0x6f, 0x6e):
+                wi(idx, 0)
 
     # ------------------------------------------------------ semantic mode
     # Pure state-query methods the oracle can answer truthfully from its
