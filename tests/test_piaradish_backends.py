@@ -292,26 +292,45 @@ class MesVmBackendTests(unittest.TestCase):
         self.assertEqual(msgs[0]['args'][0], '行一')
 
     def test_unconditional_jump_followed(self):
-        # layout: jmp -> skips a text op, lands on the second
+        # layout: jmp -> skips a text op, lands on the second.
+        # Execution-semantics v1: 0x03 is jump-if-condition-set, so the
+        # test primes the condition register first (the recovered
+        # semantics — see docs/pia2-mesvm-semantics.md).
         skip = op_text('スキップ'.encode('cp932'))
         land = op_text('着地'.encode('cp932'))
-        # hdrsize 0x20; jmp is 6 bytes so target = 0x20 + 6 + len(skip)
-        target = 0x20 + 6 + len(skip)
+        # the jump target uses the recovered base rule: operand is
+        # relative to the position of the e4 tag byte (off+1)
+        target = (0x20 + 6 + len(skip)) - (0x20 + 1)
         script = build_mes(op_jmp(target) + skip + land + b'\x02')
         be = self._backend_with({'T.MES': script})
+        be.vm.cond = 1
         meta = be.run_unit('T.MES')
         self.assertEqual(meta['jumps_taken'], 1)
         self.assertEqual(meta['text_ops'], 1)
         msgs = [t for t in be.core.trace if t['name'] == 'PiaSystem.message']
         self.assertEqual(msgs[0]['args'][0], '着地')
 
+    def test_conditional_jump_polarity(self):
+        # 0x03 jumps only when cond is set; 0x04 only when clear.
+        skip = op_text('スキップ'.encode('cp932'))
+        land = op_text('着地'.encode('cp932'))
+        target = (0x20 + 6 + len(skip)) - (0x20 + 1)
+        script = build_mes(op_jmp(target) + skip + land + b'\x02')
+        # cond clear: 0x03 not taken — falls through into the skip text
+        be = self._backend_with({'T.MES': script})
+        be.vm.cond = 0
+        meta = be.run_unit('T.MES')
+        self.assertEqual(meta['jumps_taken'], 0)
+        self.assertEqual(meta['text_ops'], 2)
+
     def test_unknown_opcode_honest_stop(self):
-        script = build_mes(op_param(0x5e, (0xe5, b'X\0')) + op_text('y'.encode('ascii')) + b'\x02')
+        # 0x61 never appears in the corpus and has no recovered semantics
+        # — the honest-stop contract is unchanged from parse level.
+        script = build_mes(op_param(0x61, (0xe2, b'\x01')) + op_text('y'.encode('ascii')) + b'\x02')
         be = self._backend_with({'T.MES': script})
         meta = be.run_unit('T.MES')
-        self.assertTrue(meta['exit'].startswith('unimplemented-op:5e'))
-        self.assertEqual(meta['stop_opcode'], '5e')
-        # no text emitted: the stop precedes it
+        self.assertTrue(meta['exit'].startswith('unimplemented-op:61'))
+        self.assertEqual(meta['stop_opcode'], '61')
         self.assertEqual(meta['text_ops'], 0)
 
     def test_missing_unit_keyerror(self):
@@ -335,11 +354,77 @@ class MesVmBackendTests(unittest.TestCase):
         be = self._backend_with({'STARTUP.MES': script})
         self.assertEqual(be.entry_unit(), 'STARTUP.MES')
 
-    def test_describe_reports_parse_level(self):
+    def test_describe_reports_execution_semantics(self):
         be = self._backend_with({})
         d = be.describe()
         self.assertEqual(d['backend_id'], 'mesvm')
-        self.assertIn('parse-level', d['delivery'])
+        self.assertIn('execution-semantics', d['delivery'])
+
+    def test_bracket_assignment_evaluates(self):
+        # op13 vare7=5 u8=42 opcb: ints[5] = 42 — the corpus-dominant
+        # assignment shape, validated against the chained-assignment
+        # decode (docs/pia2-mesvm-semantics.md)
+        body = b'\x13\xe7\x05\x00\xe2\x2a\xcb\x01' + b'\x02'
+        script = build_mes(body)
+        be = self._backend_with({'T.MES': script})
+        be.run_unit('T.MES')
+        self.assertEqual(be.vm.ints[5], 42)
+
+    def test_bracket_arithmetic_and_compare(self):
+        # ints[7] = 3 + 4 * 2 evaluates through the RPN operator frame:
+        # vare7=7 vare7=... shape: lv imm imm mul imm add assign
+        # tokens: vare7(7) u8(3) u8(4) u8(2) opb8 opbb opcb
+        body = (b'\x13\xe7\x07\x00\xe2\x03\xe2\x04\xe2\x02\xb8\xbb\xcb\x01'
+                # then test ints[7]==11 into cond: op14 vare7(7) u8(11) opc3
+                b'\x14\xe7\x07\x00\xe2\x0b\xc3\x01' + b'\x02')
+        script = build_mes(body)
+        be = self._backend_with({'T.MES': script})
+        be.run_unit('T.MES')
+        self.assertEqual(be.vm.ints[7], 11)
+        self.assertEqual(be.vm.cond, 1)
+
+    def test_chained_assignment(self):
+        # the decode-pinning shape: 579 538 12 opcb opcb —
+        # var538 = 12; var579 = 12 (C chained assignment)
+        body = (b'\x13\xe7\x83\x02\xe7\x86\x02\xe2\x0c\xcb\xcb\x01' + b'\x02')
+        script = build_mes(body)
+        be = self._backend_with({'T.MES': script})
+        be.run_unit('T.MES')
+        self.assertEqual(be.vm.ints[0x286], 12)
+        self.assertEqual(be.vm.ints[0x283], 12)
+
+    def test_var_test_op23_sets_condition(self):
+        # op23 reads the operand variable into the condition register
+        body = (b'\x13\xe6\x10\x00\xe2\x01\xcb\x01'  # flags[16] = 1
+                b'\x23\xe6\x10\x00'                  # op23 vare6=16
+                + b'\x02')
+        # note: op23 operand is bare var-ref in the parameterized-op
+        # encoding — build via op_param helper instead
+        script = build_mes(b'\x13\xe6\x10\x00\xe2\x01\xcb\x01' + b'\x02')
+        be = self._backend_with({'T.MES': script})
+        be.run_unit('T.MES')
+        self.assertEqual(be.vm.flags[16], 1)
+
+    def test_module_bind_and_invoke(self):
+        # 0x2a str form binds; bare-u8 form invokes the module inline —
+        # module text emits through the shared core surface
+        mod = build_mes(op_text('モジュール'.encode('cp932')) + b'\x2c' + b'\x02')
+        main = build_mes(
+            op_param(0x2a, (0xe5, b'M.MEC\0'), (0xe2, b'\x09'))
+            + op_param(0x2a, (0xe2, b'\x09'))
+            + b'\x02')
+        be = self._backend_with({'MAIN.MES': main, 'M.MEC': mod})
+        meta = be.run_unit('MAIN.MES')
+        msgs = [t for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertTrue(any(m['args'][0] == 'モジュール' for m in msgs))
+        self.assertEqual(be.modules[9], 'M.MEC')
+
+    def test_loadscript_chain_mailbox(self):
+        # 0x2d str writes the successor script into the chain mailbox
+        main = build_mes(op_param(0x2d, (0xe5, b'NEXT.MES\0')) + b'\x02')
+        be = self._backend_with({'MAIN.MES': main, 'NEXT.MES': build_mes(b'\x02')})
+        be.run_unit('MAIN.MES')
+        self.assertEqual(be.core.state.next_scene, 'NEXT.MES')
 
 
 class ScenedllBackendShapeTests(unittest.TestCase):

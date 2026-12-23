@@ -62,9 +62,13 @@ class ChainHost:
             meta['time'] = (core.state.ints[0x20], core.state.ints[0x21])
             chain.append(meta)
             nxt = core.state.next_scene
-            if not nxt or nxt == scene and meta['exit'] != 'ret':
-                break
             if not nxt:
+                break
+            # self-loop guard: a unit chaining into itself only continues
+            # when it ended normally — the normal-exit vocabulary is
+            # backend-owned ('ret' scenedll, 'end-op' mesvm), so the host
+            # treats every exit that is not an error/honest-stop as normal.
+            if nxt == scene and meta['exit'].startswith(('unimplemented', 'jump-oob', 'max-ops')):
                 break
             scene = nxt
             err = backend.chain_error(scene, core.state.next_dll)
