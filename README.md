@@ -33,6 +33,12 @@ backends per generation of the original technology.
 * `piaradish/presentation.py` / `piaradish/render.py` /
   `piaradish/presenter.py` / `piaradish/advplay.py` — the ADV presentation
   layer (compositor, text resolution, input).
+* `piaradish/screens.py` / `piaradish/simui.py` — the raising-sim screens:
+  player's room menu, weekly schedule editor, status/data views, uniform
+  select, save/load, config. Backend-agnostic interactive surfaces driven
+  by the host with VK-native input; integrated into the player with
+  trap-and-replay execution (deterministic re-execution with player
+  answers). No game data required for the screen logic itself.
 * `piaradish/assets.py` / `piaradish/mcg.py` — asset decoders (MCG sprite
   formats, voice `.v` production decoder, bustup/event-CG layout
   resolution).
@@ -58,16 +64,29 @@ user locally; the engine reads it at runtime from outside the repo.
 
 ## Current state
 
-* **Pia Carrot 3**: phases 1–3 complete — validated scene lifter,
+* **Pia Carrot 3**: phases 1–4 complete — validated scene lifter,
   x86 oracle, differential harness, keyed Japanese script extraction,
   headless runtime with validated playthrough, ADV presentation vertical
-  slice, voice `.v` decoder, pixel-correct sprite decode.
+  slice, voice `.v` decoder, pixel-correct sprite decode, and the
+  raising-sim screens (room menu / schedule editor / status / save-load /
+  config) with validated interactive playthrough across in-game days.
+  Remaining for a complete playthrough: extras (minigames, mga scenes,
+  effects) and frame-exact reference-capture validation of the screens.
 * **Pia Carrot 2**: mesvm execution semantics delivered — expression
   evaluator, control flow, modules; 401/401 corpus execution.
 * **Pia Carrot 1**: extraction complete — smartadv grammar extension,
   341/341 scripts parse (14,523 translation rows / 59 batches).
 * Translation extraction tooling for all three titles
   (`tools/pia_mes_translation_batch.py`, `piaradish/textexport.py`).
+
+## Evidence convention
+
+Validation evidence lives in `evidence/` at the repository root
+(gitignored, local-only — hashes, logs, captures, structured JSON, never
+game data).  Each lane writes `evidence/<lane>-NNNN/` with a README
+stating the verdict, the methodology, and the honest gaps.  This
+supersedes the historical kotohako `runtime/piaradish/evidence/` location
+for new work; pre-extraction evidence remains there as lane history.
 
 ## Tools
 

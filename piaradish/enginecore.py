@@ -55,22 +55,32 @@ from __future__ import annotations
 # Hand-transcribed from the fallthrough-accumulated switch at resident
 # 0x10012d70 (evidence probe17).  daynum 1..26 are real; beyond 26 the
 # original clamps to the last table row (8/22) — mirrored.
+# Phase-4 correction (FUN_10012d70 full decompile): the table has 32 rows,
+# not 26 — rows 27-32 (8/23-8/28) exist, built through the FUN_10012ca0
+# helper with (month, day, weekday, classification).  Classification is a
+# BITFIELD: bit0 (1) normal, bit1 (2) Saturday-fixed-shift, bit2 (4) the
+# 8/13-14 Obon event days, bit4 (0x10) the ending-period days 8/24+.
+# The schedule editor's cursor/lock mask is & 0x1e — everything except
+# plain weekdays is editor-locked (weekends auto-assign, event/ending
+# days are scripted).  8/24 (daynum 27) carries class 10 (bits 1+3).
 _PIADATE_ROWS = {
-    1: (7, 9, 0, 1), 2: (7, 26, 3, 1), 3: (7, 30, 0, 1), 4: (7, 31, 0, 1),
+    1: (7, 9, 0, 1), 2: (7, 26, 3, 1), 3: (7, 30, 0, 1), 4: (7, 31, 1, 1),
     5: (8, 1, 2, 1), 6: (8, 2, 3, 1), 7: (8, 3, 4, 1), 8: (8, 4, 5, 2),
     9: (8, 5, 6, 1), 10: (8, 6, 0, 1), 11: (8, 7, 1, 1), 12: (8, 8, 2, 1),
     13: (8, 9, 3, 1), 14: (8, 10, 4, 1), 15: (8, 11, 5, 2), 16: (8, 12, 6, 1),
     17: (8, 13, 0, 6), 18: (8, 14, 1, 6), 19: (8, 15, 2, 1), 20: (8, 16, 3, 1),
     21: (8, 17, 4, 1), 22: (8, 18, 5, 2), 23: (8, 19, 6, 1), 24: (8, 20, 0, 1),
     25: (8, 21, 1, 1), 26: (8, 22, 2, 1),
+    # rows 27-32 built via FUN_10012ca0(month=8, day, weekday, class):
+    27: (8, 23, 3, 1), 28: (8, 24, 4, 10), 29: (8, 25, 5, 10),
+    30: (8, 26, 6, 0x11), 31: (8, 27, 0, 1), 32: (8, 28, 1, 1),
 }
-# NOTE on reconstruction fidelity: rows 4/5 and 11/12 and 25/26 have
-# fallthrough-shared fields in the binary (day-31 rows share weekday 0; the
-# probe's accumulation shows 8/1 weekday=2 — 2001-08-01 really was a
-# Wednesday(3 in 0=Sunday) — the game table is authoritative regardless).
-# Row 4/5: daynum4=7/31 weekday unknown-in-table (falls through to the 8/1
-# entry which corrects weekday to 2 for daynum5); the accumulated probe
-# values are used verbatim here, matching what the engine computes.
+# NOTE: the phase-1 hand-transcription had row 4 (7/31) at weekday 0 from
+# fallthrough accumulation; the phase-4 full decompile of FUN_10012d70 shows
+# the correct per-case values verbatim (7/31 weekday 1 — 2001-07-31 really
+# was a Tuesday, consistent with the table's 0=Sunday numbering).  Rows
+# 1-26 values are otherwise unchanged, so phase-2 validation is unaffected
+# except being strictly more correct at 7/31.
 
 INTS_COUNT = 1024
 STRS_COUNT = 64
@@ -584,10 +594,25 @@ class EngineCore:
         self._rec('PiaSystem.flagClear', (lo, hi))
 
     def parameterCheck(self):
-        """1002c090: the native parameter-decay pass.  Headless treatment:
-        recorded, no-op — see runtime/piaradish README (decay constants live
-        in a data-driven loop the screen layer owns; phase-4 work)."""
-        self._rec('PiaSystem.parameterCheck', ())
+        """1002c090, decompiled in phase 4 — NOT a decay pass.  Compares each
+        of the seven parameters (ints[0x32..0x38]) against the snapshot slots
+        ints[0x3c..0x42] in /10 bands; if every band is unchanged it returns
+        silently, otherwise it slides the status frame in and back out — a
+        parameter-change notification, not a mutation.  State effect on the
+        core arrays: none.  The presentation-layer consequence (status frame
+        slide-in) is recorded for the screen layer as a notification event
+        with the list of band-changed parameters.  The original early-returns
+        when the status frame object is hidden/locked; the headless core
+        mirrors the comparison outcome faithfully and records it."""
+        s = self.state
+        changed = []
+        for k in range(7):
+            cur = s.ints[IDX_STYLE + k]
+            snap = s.ints[0x3c + k]
+            if cur // 10 != snap // 10:
+                changed.append(k)
+        self._rec('PiaSystem.parameterCheck', (), {'bands_changed': changed,
+                                                   'notify': bool(changed)})
 
     # ------------------------------------------------------------- message
     def name(self, label, voice, arg3):
