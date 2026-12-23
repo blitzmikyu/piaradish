@@ -13,8 +13,27 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from piaradish.mrg import arith_unpack, lzss_unpack, MrgError  # noqa: E402
-from piaradish.pia2img import ClmImage, McaImage, McgV1, ImageError, parse_palette  # noqa: E402
+from piaradish.mrg import arith_unpack, lzss_unpack, decrypt_index_v1, MrgError  # noqa: E402
+from piaradish.pia2img import ClmImage, McaImage, McgV1, ImageError, parse_palette, PIA2_IMAGE_KEY  # noqa: E402
+
+
+def encrypt_v1(data, key, length=None):
+    """Inverse of decrypt_index_v1: store = ror1(plain ^ key), same schedule.
+
+    The key schedule depends only on the remaining count, which is identical
+    in both directions, so the inverse uses the same iteration order.
+    """
+    out = bytearray(data)
+    k = key & 0xFF
+    idx = 0
+    remaining = len(data) if length is None else length
+    while remaining > 0:
+        xored = out[idx] ^ k
+        out[idx] = ((xored >> 1) | (xored << 7)) & 0xFF
+        k = (k + remaining) & 0xFF
+        idx += 1
+        remaining -= 1
+    return bytes(out)
 
 
 def lzss_compress_literal(data):
@@ -161,16 +180,16 @@ class McaTests(unittest.TestCase):
         w, h = 4, 2
         stride = (w + 3) & -4
         pix = bytes(range(stride * h))
-        data = self.build_mca([(w, h, 0, pix)])
-        mca = McaImage(data)
+        data = self.build_mca([(w, h, 0, pix)]); self._k0 = 0
+        mca = McaImage(data, key=0)
         self.assertEqual(mca.frame_count(), 1)
 
     def test_frame_pixels_raw(self):
         w, h = 4, 2
         stride = (w + 3) & -4
         pix = bytes(range(1, stride * h + 1))
-        data = self.build_mca([(w, h, 0, pix)])
-        mca = McaImage(data)
+        data = self.build_mca([(w, h, 0, pix)]); self._k0 = 0
+        mca = McaImage(data, key=0)
         f = mca.frame(0)
         self.assertEqual(f.width, w)
         self.assertEqual(f.pixels[:len(pix)], pix)
@@ -180,7 +199,7 @@ class McaTests(unittest.TestCase):
         stride = (w + 3) & -4
         pix = bytes(range(1, stride * h + 1))
         data = self.build_mca([(w, h, 1, pix)])
-        mca = McaImage(data)
+        mca = McaImage(data, key=0)
         f = mca.frame(0)
         self.assertEqual(f.pixels[:len(pix)], pix)
 
@@ -188,8 +207,57 @@ class McaTests(unittest.TestCase):
         with self.assertRaises(ImageError):
             McaImage(b'XXXX' + b'\0' * 100)
 
+    def test_frame_pixels_encrypted_key1(self):
+        """pia2 corpus behavior: frame bodies are byte-cipher encrypted under
+        key 1 over the full compressed length before LZSS."""
+        w, h = 4, 2
+        stride = (w + 3) & -4
+        pix = bytes(range(1, stride * h + 1))
+        # build a plaintext MCA, then re-encrypt the frame body in place
+        data = bytearray(self.build_mca([(w, h, 1, pix)]))
+        mca_plain = McaImage(bytes(data), key=0)
+        off = mca_plain.frame_offsets[0]
+        packed = struct.unpack_from('<I', data, off + 0x14)[0]
+        body = bytes(data[off + 0x20:off + 0x20 + packed])
+        enc = encrypt_v1(body, PIA2_IMAGE_KEY)
+        data[off + 0x20:off + 0x20 + packed] = enc
+        mca = McaImage(bytes(data))  # default key = PIA2_IMAGE_KEY
+        f = mca.frame(0)
+        self.assertEqual(f.pixels[:len(pix)], pix)
+
+    def test_frame_offsets_xy(self):
+        w, h = 4, 2
+        stride = (w + 3) & -4
+        pix = bytes(range(1, stride * h + 1))
+        data = bytearray(self.build_mca([(w, h, 0, pix)]))
+        mca0 = McaImage(bytes(data), key=0)
+        off = mca0.frame_offsets[0]
+        struct.pack_into('<II', data, off + 4, 136, 50)
+        mca = McaImage(bytes(data), key=0)
+        f = mca.frame(0)
+        self.assertEqual((f.x, f.y), (136, 50))
+
 
 class McgTests(unittest.TestCase):
+    def build_mcg(self, w, h, pixels, key=0):
+        """MCG 1.01 8bpp: header, palette, then (optionally key-encrypted)
+        LZSS body.  Encryption covers len(body)-1 bytes per the validated
+        corpus semantics."""
+        hdr = bytearray(0x40)
+        hdr[:8] = b'MCG 1.01'
+        struct.pack_into('<I', hdr, 0x10, 0x40)  # header size
+        struct.pack_into('<III', hdr, 0x1C, w, h, 8)
+        struct.pack_into('<I', hdr, 0x38, 0)  # packed size (0 = rest of file)
+        pal = bytearray()
+        for i in range(256):
+            pal += bytes((i, i, i, 0))
+        body = lzss_compress_literal(pixels)
+        if key:
+            # encrypt len-1 bytes, leave final byte untouched
+            enc = encrypt_v1(body, key, length=max(0, len(body) - 1))
+            body = enc[:-1] + body[-1:]
+        return bytes(hdr) + bytes(pal) + body
+
     def test_bad_magic(self):
         with self.assertRaises(ImageError):
             McgV1(b'XXXX' + b'\0' * 100)
@@ -199,6 +267,28 @@ class McgTests(unittest.TestCase):
         hdr[:8] = b'MCG 9.99'
         with self.assertRaises(ImageError):
             McgV1(bytes(hdr) + b'\0' * 100)
+
+    def test_roundtrip_key1(self):
+        """pia2 corpus behavior: MCG bodies encrypted under key 1 with len-1
+        coverage decrypt to the exact pixel payload."""
+        w, h = 8, 4
+        stride = (w + 3) & -4
+        pix = bytes((i * 7 + 3) & 0xFF for i in range(stride * h))
+        data = self.build_mcg(w, h, pix, key=PIA2_IMAGE_KEY)
+        img = McgV1(data)  # default key = PIA2_IMAGE_KEY
+        self.assertEqual(img.indices[:len(pix)], pix)
+
+    def test_cipher_inverse_consistency(self):
+        src = bytes(range(256)) * 3
+        for key in (1, 0x42, 0xFF):
+            enc = encrypt_v1(src, key)
+            dec = decrypt_index_v1(enc, key)
+            self.assertEqual(dec, src)
+            # len-1 coverage variant
+            enc2 = encrypt_v1(src, key, length=len(src) - 1)
+            enc2 = enc2[:-1] + src[-1:]
+            dec2 = decrypt_index_v1(enc2, key, length=len(src) - 1)
+            self.assertEqual(dec2, src)
 
 
 class PaletteTests(unittest.TestCase):

@@ -108,12 +108,10 @@ def cmd_inventory(args):
                     elif ext == 'MCG':
                         img = McgV1(raw)
                         img.to_rgba()
-                        # NOTE: size-exact LZSS output is a necessary but not
-                        # sufficient correctness condition for MCG pixels —
-                        # see docs/pia2-asset-formats.md section 3/4 for the
-                        # pixel-encoding blocker.  'mcg-ok' here means the
-                        # container/palette/compression chain decoded, not
-                        # that the pixels are validated correct.
+                        # Since 2026-12-23 the pixel pipeline is fully
+                        # validated: key-1 cipher over the compressed body +
+                        # LZSS reproduces coherent artwork — see
+                        # docs/pia2-asset-formats.md section 3/4.
                         row['image'] = 'mcg-ok %dx%d' % (img.width, img.height)
                         image_stats['mcg_ok'] += 1
                 except (ImageError, Exception) as ex:  # noqa: BLE001 — corpus census must not die on one bad member
@@ -157,6 +155,26 @@ def cmd_probe_images(args):
         img = ClmImage(raw)
         png = out / ('clm-%s.png' % e.name.lower().replace('.clm', ''))
         write_png(str(png), img.width, img.height, img.to_rgba())
+        written.append(png.name)
+    # MCG/MCA visual proofs: the key-1 pixel decode validated 2026-12-23.
+    cg = MrgArchive(str(root / 'CG.MRG'))
+    mcgs = [e for e in cg.entries if e.name.upper().endswith('.MCG')]
+    # pick a spread across the archive rather than the first few albums
+    picks = [mcgs[i] for i in range(0, len(mcgs), max(1, len(mcgs) // limit))][:limit]
+    for e in picks:
+        raw = extract_member(cg.blob, e)
+        img = McgV1(raw)
+        png = out / ('mcg-%s.png' % e.name.lower().replace('.mcg', ''))
+        write_png(str(png), img.width, img.height, img.to_rgba())
+        written.append(png.name)
+    mcas = [e for e in cg.entries if e.name.upper().endswith('.MCA')]
+    picks = [mcas[i] for i in range(0, len(mcas), max(1, len(mcas) // limit))][:limit]
+    for e in picks:
+        raw = extract_member(cg.blob, e)
+        mca = McaImage(raw)
+        rgba, fw, fh = mca.frame_rgba(0)
+        png = out / ('mca-%s-f0.png' % e.name.lower().replace('.mca', ''))
+        write_png(str(png), fw, fh, rgba)
         written.append(png.name)
     print('wrote', len(written), 'pngs:', written)
     return 0

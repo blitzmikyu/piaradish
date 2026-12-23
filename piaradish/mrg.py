@@ -68,12 +68,20 @@ def decrypt_index_v2(data, checksum, key=0x285EE76F):
     return bytes(out)
 
 
-def decrypt_index_v1(data, key):
-    """MRG original: rotl byte 1, xor key, key += remaining length."""
+def decrypt_index_v1(data, key, length=None):
+    """MRG original byte cipher: rotl byte 1, xor key, key += remaining length.
+
+    This is exactly the cipher prologue of the GRAPHIC.UNT unpacker at
+    0x10005706-0x10005726 (``rol al,1 / xor al,bl / add bl,cl`` with cl the
+    low byte of the remaining-count register), applied over the *compressed*
+    input bytes in place before LZSS decompression runs.  ``length`` defaults
+    to the full buffer; the MCG single-image path of the engine effectively
+    covers one byte less than the member body (see pia2img).
+    """
     out = bytearray(data)
     k = key & 0xFF
     idx = 0
-    remaining = len(data)
+    remaining = len(data) if length is None else length
     while remaining > 0:
         v = out[idx]
         out[idx] = _rotl8(v, 1) ^ k

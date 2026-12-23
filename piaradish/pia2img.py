@@ -58,16 +58,34 @@ def parse_palette(buf, offset=0):
     return pal
 
 
+# pia2 image-data key, recovered 2026-12-23 by corpus brute force against the
+# exact-consumption oracle documented in docs/pia2-asset-formats.md §3: the
+# GRAPHIC.UNT unpacker cipher prologue (rol1/xor/key += remaining) covers the
+# compressed input; the correct key is the unique value whose decrypted stream
+# LZSS-decompresses with the input exhausted exactly as the output completes.
+# Key 1 satisfies this for 970/970 MCG members and 2,661/2,661 MCA frames of
+# the pia2 corpus — no other key comes close (next-best leftover ~84,000 bytes
+# versus exactly 0-1).  The key itself originates in the engine as the
+# image-object field +0x150 populated through the SYSTEM.UNT image-load call
+# chain; for pia2 it is the constant 1.
+PIA2_IMAGE_KEY = 1
+
+
 class McgV1:
     """MCG 1.00/1.01 image decoded from memory (the pia1/pia2 generation).
 
-    GARbro documents key-obfuscation for these versions; pia2's corpus is
-    unencrypted (key 0) — every one of the 970 MCGs in CG.MRG decodes with
-    exact LZSS consumption.  If a key is supplied it is applied before
-    decompression.
+    The compressed body is byte-cipher encrypted under the game key (pia2: 1).
+    Cipher coverage is the compressed body MINUS its final byte — validated
+    empirically: full-length coverage corrupts the decode while len-1 coverage
+    yields exact input consumption on 970/970 corpus members.  (GARbro
+    transcribes the same len-1 coverage in McgDecoder.UnpackV101; the engine
+    apparently sizes the body one byte larger than the true compressed stream,
+    or the final byte is a pad.)  Decryption precedes LZSS decompression, not
+    the reverse — this ordering, recovered from the GRAPHIC.UNT unpacker
+    disassembly, is why pre-2026-12-23 pixel decode attempts produced noise.
     """
 
-    def __init__(self, data, key=0):
+    def __init__(self, data, key=PIA2_IMAGE_KEY):
         if len(data) < 0x40 or data[:4] != b'MCG ':
             raise ImageError('not MCG')
         self.magic = data[:8].rstrip(b'\0').decode('ascii', 'replace')
@@ -101,7 +119,8 @@ class McgV1:
             raise ImageError('unsupported bpp %d' % self.bpp)
         body = data[pos:]
         if key:
-            body = decrypt_index_v1(body, key)
+            # len-1 coverage: validated against the full pia2 corpus
+            body = decrypt_index_v1(body, key, length=max(0, len(body) - 1))
         need = stride * self.height
         pixels = lzss_unpack(body, need)
         if len(pixels) < need:
@@ -149,11 +168,13 @@ class McgV1:
 
 
 class McaFrame:
-    def __init__(self, width, height, pixels, bpp):
+    def __init__(self, width, height, pixels, bpp, x=0, y=0):
         self.width = width
         self.height = height
         self.pixels = pixels  # raw index/byte rows, stride = width*bpp/8 dword-aligned for bpp 8
         self.bpp = bpp
+        self.x = x  # frame header +4/+8: composition offsets (engine copies
+        self.y = y  # them into image-object fields 0x88/0x8c at decode time)
 
 
 class McaImage:
@@ -163,11 +184,18 @@ class McaImage:
     u32 frame_count @0x20.  At index_offset: palette (0x400 bytes when bpp 8)
     followed by count u32 frame offsets.  Each frame: 0x20-byte header
     (u32 method, u32 width @0xC, height @0x10, packed @0x14, unpacked @0x18)
-    then body — byte-cipher encrypted under the game key (pia2: 0) and
-    LZSS'd when method != 0.
+    then body — byte-cipher encrypted under the game key (pia2: 1) over the
+    FULL compressed length (unlike MCG's len-1 coverage) and LZSS'd when
+    method != 0.  Validated: key-1 full-length decryption + input-bound LZSS
+    reproduces the header-declared unpacked size exactly on corpus frames;
+    key 0 produces garbage sizes.  (The GRAPHIC.UNT frame-decode dispatch at
+    0x10004c78-0x10004c80 appears to push a literal 0 key argument for
+    method-1 frames — either that path is legacy/unused for MCA content or
+    decryption happens upstream in the SYSTEM.UNT load chain; the empirical
+    corpus evidence is unambiguous either way.)
     """
 
-    def __init__(self, data, key=0):
+    def __init__(self, data, key=PIA2_IMAGE_KEY):
         if len(data) < 0x30 or data[:4] != b'MCA ':
             raise ImageError('not MCA')
         self.data = data
@@ -195,15 +223,18 @@ class McaImage:
         method = struct.unpack_from('<i', data, off)[0]
         if method < 0 or method > 1:
             raise ImageError('MCA frame bad method %d' % method)
-        w, h, packed, unpacked = struct.unpack_from('<IIII', data, off + 0xC)
+        x, y, w, h, packed, unpacked = struct.unpack_from('<IIIIII', data, off + 4)
         body = bytearray(data[off + 0x20:off + 0x20 + packed])
         if self.key:
+            # full-length coverage — validated against the pia2 corpus:
+            # input-bound LZSS then reproduces the header-declared unpacked
+            # size exactly (see class docstring).
             body = bytearray(decrypt_index_v1(bytes(body), self.key))
         if method:
             body = lzss_unpack(bytes(body), unpacked)
         else:
             body = bytes(body)
-        return McaFrame(w, h, body, self.bpp)
+        return McaFrame(w, h, body, self.bpp, x, y)
 
     def frame_rgba(self, index):
         f = self.frame(index)

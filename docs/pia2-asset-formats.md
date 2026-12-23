@@ -49,55 +49,82 @@ proof), menu/config overlays. The dominant saturated green in the plates is
 the chroma-key background, consistent with palette byte-4 key flags.
 Visual proofs in `piaradish-pia2assets-0001/clm-*.png`.
 
-## 3. MCA multi-frame images — PARSED (container solved, pixels blocked)
+## 3. MCA multi-frame images — SOLVED (2026-12-23, key mechanism reversed)
 
 `piaradish/pia2img.py: McaImage`. Container fully decoded: 0x30-byte header,
 inline palette (bpp 8), frame-offset table, per-frame 0x20-byte headers
-(method/width/height/packed/unpacked). **255/255 MCA members parse; 2,661
-frames total**; every frame LZSS-decompresses to exactly its header-declared
-unpacked size. Frame geometry is sane (e.g. 013F.MCA: 25 frames of 94×75 —
-mouth/eye animation strips for character bust-ups).
+(method@0, x@4, y@8, width@0xC, height@0x10, packed@0x14, unpacked@0x18).
+**255/255 MCA members parse; 2,661 frames total**; every frame decrypts and
+LZSS-decompresses to exactly its header-declared unpacked size.
 
-**Blocker — pixel payload encoding.** LZSS output is structurally exact but
-renders as sparse noise in every tested interpretation (raw rows, transposed,
-h/v delta, row-unrotation, grayscale). Analysis depth reached:
+**The pixel payload mechanism — solved.** The pre-key analysis (below, kept
+for the record) reached the correct mechanism family but missed three
+details that the 2026-12-23 follow-up pinned down:
 
-1. The MCG/MCA pixel bytes are the same family of encoding (both noise).
-2. Disassembly of the GRAPHIC.UNT decode dispatch (0x10004be0-0x10004c95)
-   proves three decode paths selected by image-header type: type-0 =
-   arithmetic decoder at 0x10005010 with encrypted frequency table (key
-   schedule `k += 0x100-i` over the first 256 bytes only), type-1 = LZSS,
-   type-2+ = third decoder at 0x1000cae0. Version `2.00` heads take the
-   arithmetic path; `1.01` takes LZSS.
-3. Both paths receive a **decryption key** from image-object field +0x150,
-   which is populated by the caller (SYSTEM.UNT 0x100032a5/0x100034e8/0x10003909
-   store `[ebp+0x24]` into it) — the key is a per-call parameter originating
-   in the script engine's image-load opcode path, not a fixed constant in
-   either binary's immediate data. Recovering it requires tracing the
-   SYSTEM.UNT call sites' callers (the script VM's bitmap-load opcode
-   handler) — the next concrete reversing step.
-4. Brute force of all 256 keys under the MRG-index byte cipher (rol1/xor/
-   k+=remaining) does NOT yield exact-size decodes for any MCG tested, so
-   either the key cipher for image data differs from the archive-index
-   cipher variant tried, or the pixel data additionally needs the type-0/2
-   post-transform. The arithmetic hypothesis was definitively excluded for
-   MCG 1.01 bodies (no key produces a valid frequency table decode).
-5. Palette structure IS plaintext: BGRA quads at header+0x40 with leading
-   transparent-black entries (`00 00 00 01` repeating), real colors from
-   entry ~22 (`3f 4d 8c` muted tones) — no decryption needed there.
+1. **The cipher applies to the COMPRESSED bytes, before LZSS — not after.**
+   The GRAPHIC.UNT unpacker prologue at 0x10005706-0x10005726 decrypts the
+   compressed input in place (`rol al,1 / xor al,bl / add bl,cl` — key
+   accumulates the remaining-count low byte), then runs the standard LZSS
+   over the plaintext. Encoding order at pack time was compress-then-encrypt.
+   Every pre-solution brute force decrypt-then-inspect round missed because
+   the exact-consumption oracle was never applied to the right byte layer —
+   piaradish's output-capped LZSS hid input-consumption desync.
+2. **The key is the constant 1 for the entire pia2 corpus.** Brute force
+   with the exact-consumption oracle (correct key ⇔ LZSS input exhausts
+   exactly as the output completes): key 1 is unique for every member —
+   next-best keys leave ~84,000 input bytes unconsumed versus exactly 0-1
+   for key 1. The engine sources it from image-object field +0x150 populated
+   through the SYSTEM.UNT image-load chain; whatever that chain computes for
+   pia2, the effective value is 1 for all 970 MCGs and all 2,661 MCA frames.
+3. **Cipher coverage differs per container.** MCA frames: the full compressed
+   length — input-bound LZSS then reproduces the header-declared unpacked
+   size exactly. MCG single images: coverage is len-1 (the final byte is
+   untouched — either a pad byte or an off-by-one in the engine's body-length
+   computation; GARbro transcribes the same len-1 coverage in
+   `McgDecoder.UnpackV101`).
 
-This is the single remaining hard blocker for pia2 image presentation.
-Estimated follow-up: 1-2h of focused reversing on the SYSTEM.UNT image-load
-call chain, or a dynamic oracle run (fan-rebuilt ADVWIN32 is runnable; a
-debugger session breaking on the 0x10005700 unpacker entry would observe
-the key argument directly — probably the cheapest path).
+Validation evidence: 970/970 MCG and 255/255 MCA containers (2,661 frames)
+decode with zero failures in the inventory run; visual proofs render coherent
+artwork — full event CGs (p2ev40: water-play scene with correct color/anatomy),
+character animation strips (kouji19: five-pose protagonist row), MCA eye/mouth
+cels on chroma-key green (alv01, 011F — exactly the overlay fragments the
+engine composites onto bust-ups), and the album thumbnail sheets. Coherence
+metric on flat artwork: horizontal-neighbor equality 0.82 (noise baseline
+0.057, random 0.004). Proofs in `piaradish-pia2assets-0002/`.
 
-## 4. MCG 1.01 images — PARSED (same pixel blocker)
+Residual curiosities (non-blocking, documented for completeness):
 
-`piaradish/pia2img.py: McgV1`. Header parse, palette extraction, and the
-LZSS decompression chain implemented per GARbro's format documentation.
-Same pixel-payload blocker as MCA §3 — the container work is done, the
-pixel decoding awaits the key question.
+* The GRAPHIC.UNT frame-decode dispatch at 0x10004c78-0x10004c80 pushes a
+  literal 0 as the key argument for method-1 frames — yet corpus evidence
+  proves frames ARE key-1 encrypted. Either that dispatch is a legacy/unused
+  path for MCA content, or frame decryption happens upstream in SYSTEM.UNT's
+  load chain. The MCA path has no direct callers in GRAPHIC.UNT (it is
+  reached through the unit callback table), consistent with the legacy-path
+  reading. Empirical decode is unambiguous either way.
+* MCG 2.00 arithmetic-channel images do not exist in the pia2 corpus and
+  remain unimplemented (GARbro documents the format: per-channel arithmetic
+  planes + Paeth-like reconstruction filter).
+* Frame x/y composition offsets (header +4/+8) are now parsed and exposed —
+  the engine copies them into image-object fields 0x88/0x8c at decode time.
+
+### Pre-solution analysis (kept for the record)
+
+<details>
+The 2026-12-23 morning lane left this item as the documented blocker with
+these partially-correct observations: the three-way decode dispatch in
+GRAPHIC.UNT (arith/LZSS/third), the key flow from image-object +0x150, the
+failed fixed-key brute force (wrong byte layer — output-side instead of
+compressed-input-side), and the plaintext palette. The elimination matrix in
+that analysis remains valid for the interpretation-level hypotheses it
+covered (row-rotation, deltas, transpose, tiling, nibble/bit tricks); none of
+those were ever the issue — the payload was simply still encrypted.
+</details>
+
+## 4. MCG 1.01 images — SOLVED (same key mechanism as MCA §3)
+
+`piaradish/pia2img.py: McgV1`. Full pipeline: header parse, palette, key-1
+cipher over the compressed body (len-1 coverage), LZSS. 970/970 corpus
+members decode; visual proofs coherent — see §3.
 
 ## 5. WMSD music — SOLVED at structure level, transcode prototype
 
@@ -141,8 +168,7 @@ WAV effects are likewise plain RIFF. Extraction is the generic MRG path.
 
 ## What blocks pia2 full presentation
 
-1. **MCG/MCA pixel decoding** (§3) — the one hard reversing item: the
-   image-data decryption key/algorithm. Everything else visual is solved.
+1. ~~MCG/MCA pixel decoding~~ — SOLVED 2026-12-23 (§3/§4).
 2. WMSD playback fidelity — the open questions in §5 (structure solved;
    music playback possible but approximate until the record semantics are
    finalized).
@@ -157,3 +183,12 @@ structural solution in ~40 minutes of analysis; the MCG/MCA pixel-key hunt
 consumed the majority of the lane (~1.5h) across black-box brute force,
 GARbro transcription analysis, and native disassembly — ending at a precise
 blocker statement with two concrete follow-up paths rather than a solution.
+
+Follow-up lane (2026-12-23 afternoon, ~1h): the static-disassembly path
+solved it without needing the dynamic oracle. Reading the GRAPHIC.UNT
+unpacker prologue byte-for-byte established the compress-then-encrypt
+operation order; the MCG-native decode path at 0x100048c0-0x1000496b (passing
+the live key, unlike the frame path) confirmed the mechanism; the
+exact-consumption brute-force oracle then pinned key = 1 uniquely. Corpus
+validation and visual proofs green on first implementation; piaradish test
+suite 204/204.
