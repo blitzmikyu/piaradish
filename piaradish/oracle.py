@@ -454,9 +454,108 @@ class Oracle:
         key2 = '%s@%x' % (name, pc)
         if key2 in self.answers:
             ret = self.answers[key2]
+        elif self.semantic_queries and name in self.SEMANTIC_METHODS:
+            ret = self._semantic_answer(name, args)
         else:
             ret = self.answers.get(name, self.answers.get('*', 0))
         self._do_skip(mu, retbytes, ret)
+
+    # ------------------------------------------------------ semantic mode
+    # Pure state-query methods the oracle can answer truthfully from its
+    # own ints[] memory image instead of a scripted constant.  This is the
+    # multi-state-validation enabler: at non-zero initial states a zero
+    # scripted answer is the WRONG oracle truth for these queries — the
+    # original machine code would compute a nonzero value.  Read-only
+    # methods only; anything mutating still falls to the scripted table.
+    SEMANTIC_METHODS = frozenset({
+        'PiaSystem.isDay', 'PiaSystem.isWeek', 'PiaSystem.isTime',
+        'PiaSystem.isDayAfter', 'PiaSystem.isTimeAfter',
+        'PiaSystem.job', 'PiaSystem.jobTime',
+        'PiaSystem.love', 'PiaSystem.condition', 'PiaSystem.money',
+        'PiaSystem.tenderness', 'PiaSystem.style', 'PiaSystem.guts',
+        'PiaSystem.scholastic', 'PiaSystem.strength', 'PiaSystem.notoriety',
+        'PiaSystem.topLove', 'PiaSystem.parameterCheck',
+    })
+    semantic_queries = False
+
+    def _semantic_answer(self, name, args):
+        """Evaluate a state query against the live ints[] memory."""
+        from .enginecore import piadate, weekday_of, sched_base, love_index
+        base = CTX_BASE + INTS_OFF
+
+        def ri(idx):
+            v = self.r32(base + 4 * idx)
+            return v - (1 << 32) if v >= 0x80000000 else v
+
+        def signed(a):
+            return a - (1 << 32) if a >= 0x80000000 else a
+
+        month, day, hour, minute = ri(0x1e), ri(0x1f), ri(0x20), ri(0x21)
+        meth = name.split('.', 1)[1]
+        cargs = [signed(a) for a in args]
+        if meth == 'isWeek':
+            return 1 if cargs and weekday_of(month, day) == cargs[0] else 0
+        if meth == 'isDay':
+            if len(cargs) == 2:
+                return 1 if month == cargs[0] and day == cargs[1] else 0
+            if len(cargs) >= 4:
+                dcur = piadate(month, day)
+                dlo = piadate(cargs[0], cargs[1])
+                dhi = piadate(cargs[2], cargs[3])
+                return 1 if dcur and dlo and dlo <= dcur <= (dhi or dlo) else 0
+            return 0
+        if meth == 'isDayAfter':
+            dcur = piadate(month, day)
+            dref = piadate(cargs[0], cargs[1]) if len(cargs) >= 2 else 0
+            return 1 if dcur and dref and dcur >= dref else 0
+        if meth == 'isTime':
+            if len(cargs) == 2:
+                return 1 if hour == cargs[0] and minute == cargs[1] else 0
+            if len(cargs) >= 4:
+                cur = hour * 60 + minute
+                return 1 if cargs[0] * 60 + cargs[1] <= cur <= cargs[2] * 60 + cargs[3] else 0
+            return 0
+        if meth == 'isTimeAfter':
+            cur = hour * 60 + minute
+            return 1 if len(cargs) >= 2 and cur >= cargs[0] * 60 + cargs[1] else 0
+        if meth in ('job', 'jobTime'):
+            if len(cargs) >= 2:
+                d = piadate(cargs[0], cargs[1])
+            else:
+                d = piadate(month, day)
+            if not d:
+                return 0
+            return ri(sched_base(d) + (2 if meth == 'job' else 1))
+        if meth == 'love':
+            if len(cargs) == 1:
+                c = cargs[0]
+                return ri(love_index(c)) if 1 <= c <= 10 else 0
+            return 0
+        if meth == 'topLove':
+            order = [1, 7, 5, 6, 3, 8, 4, 2, 9, 10]
+            best, bestv = 1, ri(love_index(1))
+            for c in order[1:]:
+                v = ri(love_index(c))
+                if bestv < v:
+                    bestv, best = v, c
+            return best
+        if meth == 'money':
+            return ri(0x28)
+        if meth == 'condition':
+            return ri(0x38)
+        if meth == 'tenderness':
+            return ri(0x33)
+        if meth == 'style':
+            return ri(0x32)
+        if meth == 'guts':
+            return ri(0x34)
+        if meth == 'scholastic':
+            return ri(0x35)
+        if meth == 'strength':
+            return ri(0x36)
+        if meth == 'notoriety':
+            return ri(0x37)
+        return 0
 
     def _skip_generic(self, mu, pc, name, retbytes):
         self.log.add(name, [], mu.reg_read(UC_X86_REG_ECX), pc, [])
