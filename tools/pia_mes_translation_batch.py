@@ -88,6 +88,11 @@ GAMES = {
         'profile': 'advwin32',
         'tree': 'pia-carrot-2',
     },
+    'pia1': {
+        'archive': 'dat/p1_scmes.mrg',
+        'profile': 'smartadv',
+        'tree': 'pia-carrot-1',
+    },
 }
 
 CAL_RE = re.compile(r'^(\d+)M(\d+)(D|DN|EVT\d*)?$', re.I)
@@ -125,6 +130,9 @@ def stable_row_id(game: str, script: str, locator: str, raw: bytes) -> str:
     return '%s:%s:%s:%s' % (game, safe_token(script.lower()), safe_token(locator), digest)
 
 
+PIA1_AM_RE = re.compile(r'^AM(\d+)([ABITX])?$', re.I)
+
+
 def calendar_meta(script: str) -> dict:
     stem = script.upper().rsplit('.', 1)[0]
     m = CAL_RE.match(stem)
@@ -139,12 +147,39 @@ def calendar_meta(script: str) -> dict:
             meta['slot'] = 'event'
             meta['event_index'] = int(slot[3:] or 0)
         return meta
-    if stem == 'STARTUP':
+    # pia1 smartadv naming: AMnnn = morning/date-keyed day scripts with a
+    # variant suffix letter (B = the common second-half variant, A rare,
+    # I/T/X event variants); heroine files are name-keyed (SATOMI03,
+    # SYOUKO01, SIHO02, YUKIKO00, MOVE24H = movement-map slots, ARB* =
+    # part-time-job (arbeit) event scripts, CHRCALL*/CHRDATA* = heroine
+    # call/phone systems, CALL* = telephone, OMAKE* = bonus).
+    am = PIA1_AM_RE.match(stem)
+    if am:
+        meta = {'day_index': int(am.group(1)), 'section': 'calendar'}
+        variant = am.group(2)
+        if variant:
+            meta['variant'] = variant
+        return meta
+    if stem.startswith('ARB'):
+        return {'section': 'arbeit'}
+    if stem.startswith('MOVE'):
+        return {'section': 'movement'}
+    if stem.startswith(('CHRCALL', 'CHRDATA')):
+        return {'section': 'heroine-call-system'}
+    if stem.startswith('CALL'):
+        return {'section': 'telephone'}
+    if stem.startswith('OMAKE'):
+        return {'section': 'omake'}
+    if stem in ('STARTUP', 'SYSINIT'):
         return {'section': 'startup'}
+    if stem.startswith('SROOL'):
+        return {'section': 'system-scroll'}
     if stem.startswith('SAVE'):
         return {'section': 'system-save'}
     if stem.startswith('_'):
         return {'section': 'system'}
+    if re.match(r'^(SATOMI|SYOUKO|SIHO|YUKIKO|YUKARI|KIYOMI|REIKA|RUMI|SAORI)', stem):
+        return {'section': 'heroine-script'}
     return {'section': 'side-script'}
 
 
@@ -298,6 +333,171 @@ def assemble_lines_precise(ops):
     return out
 
 
+# ---------------------------------------------------------------------------
+# smartadv (pia1) row extraction
+# ---------------------------------------------------------------------------
+#
+# The SmartAdv generation delivers text differently from advwin32:
+#
+# * **No 0x38 name-insert op and no 【label】 pseudo-lines** — the speaker
+#   name is a string operand written to string-variable vare8[0] by a
+#   ``0x13 vare8(0) str(NAME) ...opcb`` bracket assignment, then rendered
+#   into the name plate framed by the PUA glyphs \ue00e/\ue00f (the
+#   ``\ue00e\u3000``/``\u3000\ue00f`` bracket strings — 13,508 occurrences,
+#   exactly matching the 0x7c-op count).  The extractor tracks the most
+#   recent vare8[0] string assignment linearly through the op stream; this
+#   is a heuristic approximation of the true dataflow (a static single
+#   pass, no branching) but covers 16,521/16,990 text ops corpus-wide, and
+#   rows carry ``speaker`` verbatim or empty.
+# * **Op 0x7c(vare8 1, vare6 1024, u32 N)** fires once per display line
+#   right before its text op(s); the u32 is a running positional line index
+#   (0,1,2,3... per script).  It is preserved on the row as ``line_index``
+#   — exactly the positional key a future PC-FX-derived voice pack needs to
+#   key lines (the analysis doc's positional-structure requirement).
+# * **Speaker label variants**: plain names (裕介/さとみ/志保...) vs
+#   ``Xの声`` voice-over variants vs the pseudo-speakers 心の声 (inner
+#   monologue) and 擬音 (sound-effect caption) — all preserved verbatim.
+# * **Markup**: ``<2>`` emphasis/rubi marker (78 occurrences, always at
+#   line start — e.g. ``<2>って雑誌か・・・``), PUA glyphs \ue086 (7 rows)
+#   and \ue01e (3 rows, same glyph family as pia2), embedded ``\n`` hard
+#   breaks.  All preserved verbatim.
+# * Consecutive 0x11 text ops in one run are separate display lines of one
+#   page — exported as individual rows, same convention as pia2.
+
+NAMEPLATE_FRAGMENTS = ('\ue00e\u3000', '\u3000\ue00f', '\n', '')
+
+
+def extract_script_rows_smartadv(game: str, script: str, ops) -> tuple:
+    rows = []
+    notes = {
+        'speaker_tracked': 0,
+        'speaker_untracked': 0,
+        'line_indexed': 0,
+        'multi_op_lines': 0,
+        'pseudo_speaker_rows': 0,
+    }
+    opseq = list(ops)
+    # pass 1: linear speaker tracking — most recent vare8(0) str assignment
+    # that is not a nameplate fragment.  Also track the latest 0x7c line index.
+    speaker_by_off = {}
+    lineindex_by_off = {}
+    last_sp = ''
+    last_li = None
+    for off, opcode, operand in opseq:
+        if opcode == 0x13 and isinstance(operand, list) and len(operand) >= 2:
+            if operand[0] == ('vare8', 0) and operand[1][0] == 'str':
+                t = decode_str(operand[1][1])
+                if t not in NAMEPLATE_FRAGMENTS:
+                    last_sp = t
+        elif opcode == 0x7c and isinstance(operand, list) and len(operand) == 3:
+            if operand[2][0] == 'u32':
+                last_li = operand[2][1]
+        elif opcode == 0x11:
+            speaker_by_off[off] = last_sp
+            lineindex_by_off[off] = last_li
+
+    # pass 2: assemble display lines — runs of consecutive 0x11 ops
+    lines = []
+    cur = None
+
+    def close():
+        nonlocal cur
+        if cur is not None:
+            lines.append(cur)
+            cur = None
+
+    for off, opcode, operand in opseq:
+        if opcode == 0x11:
+            text = text_of(operand)
+            if cur is None:
+                cur = {'texts': [text], 'start_off': off, 'end_off': off, 'offsets': [off]}
+            else:
+                cur['texts'].append(text)
+                cur['end_off'] = off
+                cur['offsets'].append(off)
+            continue
+        close()
+    close()
+
+    seq = 0
+    for line in lines:
+        text = ''.join(line['texts'])
+        if not text.strip():
+            continue
+        seq += 1
+        sp = speaker_by_off.get(line['start_off'], '')
+        li = lineindex_by_off.get(line['start_off'])
+        raw = text.encode('cp932', 'replace')
+        row = {
+            'game': game,
+            'script': script,
+            'kind': 'line',
+            'byte_offset': '0x%x' % line['start_off'],
+            'seq': seq,
+            'speaker': sp,
+            'speaker_label': sp,
+            'voice': '',
+            'jp': text,
+        }
+        if li is not None:
+            row['line_index'] = li
+            notes['line_indexed'] += 1
+        if len(line['texts']) > 1:
+            notes['multi_op_lines'] += 1
+            row['parts'] = len(line['texts'])
+        if sp:
+            notes['speaker_tracked'] += 1
+            if sp in ('心の声', '擬音'):
+                notes['pseudo_speaker_rows'] += 1
+        else:
+            notes['speaker_untracked'] += 1
+        row['id'] = stable_row_id(game, script, 'off%x-t' % line['start_off'], raw)
+        rows.append(row)
+
+    # choices/menu captions: string writes to vare8 slots OTHER than slot 0
+    # (slot 0 is the speaker-name channel).  Shape recovered from the shop
+    # menus (MOVE02F.MES etc.): ``13 vare8(3) str(CAPTION) opcc`` writes the
+    # caption into the menu-line string variable; caption strings carry a
+    # trailing ``\n`` in the menu shape, stripped for the row but noted.
+    choice_rows = []
+    for off, opcode, operand in opseq:
+        if opcode == 0x13 and isinstance(operand, list) and len(operand) >= 2:
+            first = operand[0]
+            if first[0] == 'vare8' and first[1] != 0 and operand[1][0] == 'str':
+                caption = decode_str(operand[1][1])
+                if caption.strip() and caption not in NAMEPLATE_FRAGMENTS:
+                    stripped = caption.strip('\n')
+                    # resource channels share the same vare8-nonzero write
+                    # shape (.MCG/.mp2/Back06/Carrot12/Chr22/Omake01 are
+                    # asset/module references written through slots 6/9/10).
+                    # Translatable captions carry Japanese characters and no
+                    # file-extension/dot — filter on content, not slot, so
+                    # the rule survives slot reuse across scripts.
+                    has_japanese = any(ord(ch) > 0x2fff or 0x3040 <= ord(ch) <= 0x30ff
+                                       for ch in stripped)
+                    if stripped.strip() and has_japanese and '.' not in stripped \
+                            and not stripped.startswith(('Back', 'Carrot', 'Chr', 'Omake', 'Miss')):
+                        raw = stripped.encode('cp932', 'replace')
+                        choice_rows.append({
+                            'game': game,
+                            'script': script,
+                            'kind': 'choice',
+                            'byte_offset': '0x%x' % off,
+                            'speaker': '',
+                            'speaker_label': '',
+                            'voice': '',
+                            'jp': stripped,
+                            'menu_slot': first[1],
+                            'id': stable_row_id(game, script, 'c%x-c' % off, raw),
+                        })
+    rows.extend(choice_rows)
+    notes['choice_rows'] = len(choice_rows)
+    rows.sort(key=lambda r: int(r['byte_offset'], 16))
+    for idx, row in enumerate(rows):
+        row['seq'] = idx + 1
+    return rows, notes
+
+
 def extract_script_rows(game: str, script: str, ops) -> tuple:
     """Walk one script emitting rows.  Returns (rows, notes)."""
     rows = []
@@ -447,7 +647,10 @@ def extract_game(game: str, game_dir: Path, workspace: Path,
         except ParseError as failure:
             parse_failures.append({'script': name, 'error': str(failure)})
             continue
-        rows, notes = extract_script_rows(game, name, ops)
+        if spec['profile'] == 'smartadv':
+            rows, notes = extract_script_rows_smartadv(game, name, ops)
+        else:
+            rows, notes = extract_script_rows(game, name, ops)
         cal = calendar_meta(name)
         for row in rows:
             row.update(cal)
@@ -460,8 +663,8 @@ def extract_game(game: str, game_dir: Path, workspace: Path,
             **cal,
             **notes,
         }
-        for key in total_notes:
-            total_notes[key] += notes.get(key, 0)
+        for key in notes:
+            total_notes[key] = total_notes.get(key, 0) + notes.get(key, 0)
 
     if parse_failures:
         raise SystemExit('%s: %d scripts failed to parse: %s'
@@ -617,7 +820,10 @@ def validate_game(game: str, game_dir: Path, workspace: Path,
     for name in names:
         data = arc.read(name)
         profile, ops = parse_script(data)
-        script_rows, _notes = extract_script_rows(game, name, ops)
+        if spec['profile'] == 'smartadv':
+            script_rows, _notes = extract_script_rows_smartadv(game, name, ops)
+        else:
+            script_rows, _notes = extract_script_rows(game, name, ops)
         fresh.extend(script_rows)
     order = {name: idx for idx, name in enumerate(names)}
     fresh.sort(key=lambda r: (order[r['script']], r['seq']))

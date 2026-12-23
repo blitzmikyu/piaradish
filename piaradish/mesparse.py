@@ -5,10 +5,9 @@ The grammar reproduces regomne/chinesize's public ADVWin32 scan grammar
 in the generation analysis: **401/401 pia2 scripts parse clean** under the
 ADVWin32 profile, zero desyncs.  Pia1's SmartAdv generation is the same
 grammar family extended past the 0x7b opcode ceiling (parameterized ops in
-the 0x7d+ range) — the SmartAdv profile here accepts the documented
-extension shape but exact 0x7d+ arity is generation-analysis work still
-ahead, so parse coverage of pia1 is partial-by-design and honestly
-reported.
+the 0x7d+ range) — the SmartAdv extension is now fully recovered at
+parse level: **341/341 pia1 scripts parse clean** at the smartadv ceiling
+0x7e with 100% boundary-validated jump targets (see PROFILE_CEILINGS below).
 
 Grammar notes (from the probe evidence, docs/pia-radish-generation-analysis
 section 2.4):
@@ -178,7 +177,37 @@ def detect_profile(data):
     return None
 
 
-def parse_script(data, profile=None, ceiling=0x7b):
+# Per-generation opcode ceilings, recovered from the interpreter binaries:
+#
+# * advwin32 (pia2): ceiling 0x7b — regomne/chinesize public grammar,
+#   reproduced 401/401 clean in the generation analysis.
+# * smartadv (pia1): ceiling 0x7e — recovered 2026-12-23 from smartadv.dll's
+#   opcode-handler table, which the constructor (FUN_10009c00) builds as a
+#   0x7f-entry dword array at object offset 0xa114 copied from immediates;
+#   unassigned opcodes are zero.  Live entries span 0x1c-0x30 plus 0x7c/0x7d
+#   (0x7e unassigned but harmless as a ceiling since it never appears in the
+#   corpus).  Corpus validation: 341/341 pia1 scripts parse end-to-end with
+#   zero slack, and 87,756/87,756 jump operands (ops 0x03/0x04) land exactly
+#   on instruction boundaries once the base is applied:
+#
+#   **jump target = operand + position of the e4 tag byte** (i.e. the u32 is
+#   relative to the byte after the opcode).  The four seeming exceptions are
+#   jumps onto a 0x12 line-marker byte, which the fetch loop skips — they are
+#   boundaries too (the marker precedes the instruction).
+#
+# The SmartAdv extension is therefore purely additive: same operand tags,
+# same bracket expressions, same self-delimiting parameter scan — the opcode
+# space simply continues past advwin32's ceiling with two new parameterized
+# ops (0x7c display/speaker-context op, 0x7d sub-opext family whose first
+# operand is a u8 sub-opcode; 33 distinct sub-opcodes observed in the pia1
+# corpus).
+PROFILE_CEILINGS = {
+    'advwin32': 0x7b,
+    'smartadv': 0x7e,
+}
+
+
+def parse_script(data, profile=None, ceiling=None):
     """Parse one MES/MEC script into a list of operations.
 
     Returns ``(profile, ops)`` where each op is ``(offset, opcode, operand)``
@@ -187,10 +216,15 @@ def parse_script(data, profile=None, ceiling=0x7b):
     parameterized ops.  Raises ParseError on desync — the generation
     analysis established that a desync is a grammar-version mismatch, never
     corrupt data (the corpora are hash-verified extractions).
+
+    ``ceiling`` defaults to the detected profile's recovered ceiling
+    (0x7b advwin32 / 0x7e smartadv).
     """
     profile = profile or detect_profile(data)
     if profile is None:
         raise ParseError('bad magic')
+    if ceiling is None:
+        ceiling = PROFILE_CEILINGS[profile]
     mes = ByteIO(data)
     mes.read(0x10)
     fsize, hdrsize = struct.unpack('4xII4x', mes.read(0x10))
@@ -201,11 +235,96 @@ def parse_script(data, profile=None, ceiling=0x7b):
     return profile, ops
 
 
+# cp932 lead rows python leaves entirely unmapped — the game-font glyph
+# rows.  Compressed onto three 188-position rows in the BMP private-use
+# area (U+F000-U+F233).  Trail compression: 0x40-0x7E -> 0-62, skip 0x7F,
+# 0x80-0xFC -> 63-187 (the standard shift-jis row layout).
+_GAME_FONT_ROWS = (0xEB, 0xEC, 0xEF)
+
+# Standard-area holes: pairs inside otherwise-mapped rows that cp932 does
+# not define.  Only one occurs in the corpus (85 41, the decorative
+# sparkle in ``<8541>様<8541>``); assign hole pairs sequentially from
+# U+F240 keyed by their raw pair value so the mapping is deterministic and
+# documented.  If a future corpus surfaces additional holes, extend this
+# table — validate catches any unmapped remainder as U+FFFD rows.
+_KNOWN_HOLES = {
+    0x8541: 0xF240,
+}
+
+
+def _trail_pos(trail):
+    if 0x40 <= trail <= 0x7E:
+        return trail - 0x40
+    if 0x80 <= trail <= 0xFC:
+        return trail - 0x41
+    return None
+
+
+def _eudc_pua(lead, trail):
+    """Deterministic private-use mapping for byte pairs cp932 leaves
+    unmapped.  See decode_cp932_eudc for the full story.  Returns the PUA
+    codepoint, or None for pairs outside the known-unmapped space (caller
+    falls back to U+FFFD honestly rather than inventing collisions)."""
+    pair = (lead << 8) | trail
+    if pair in _KNOWN_HOLES:
+        return _KNOWN_HOLES[pair]
+    if lead in _GAME_FONT_ROWS:
+        pos = _trail_pos(trail)
+        if pos is not None:
+            return 0xF000 + _GAME_FONT_ROWS.index(lead) * 188 + pos
+    return None
+
+
+def decode_cp932_eudc(data):
+    """CP932 decode, lossless for the pia-mes corpus.
+
+    Identical to plain cp932 for all standard text (including the Windows
+    EUDC rows 0xF0-0xF9, which cp932 maps into PUA itself).  The pia1 game
+    font carries custom glyphs in the cp932-undefined lead rows
+    0xEB/0xEC/0xEF — decorative hearts and sparkles: corpus examples are
+    ``ちゅっ<ec41>`` (kiss + heart), ``お兄ちゃん<ebbd><ebbd>`` (heart pair),
+    ``<8541>様<8541>`` (sparkle framing) — plus the standard-area hole
+    0x8541.  These are NOT the Windows EUDC area; they are a game-specific
+    font hack with no standard mapping.  They are transcribed
+    deterministically into the BMP private-use area (U+F000-U+F240,
+    collision-free with the Windows-EUDC PUA at U+E000-E757 and the corpus
+    glyph PUAs at U+E01E/U+E086), so rows round-trip losslessly and
+    translation production can substitute per glossary decision, exactly
+    like the pia2 PUA glyph family."""
+    out = []
+    i = 0
+    n = len(data)
+    while i < n:
+        b = data[i]
+        if b < 0x80 or 0xA1 <= b <= 0xDF:
+            out.append(chr(b) if b < 0x80 else data[i:i+1].decode('cp932'))
+            i += 1
+            continue
+        if i + 1 < n:
+            pair = data[i:i+2]
+            try:
+                out.append(pair.decode('cp932'))
+                i += 2
+                continue
+            except UnicodeDecodeError:
+                pua = _eudc_pua(b, data[i + 1])
+                if pua is not None:
+                    out.append(chr(pua))
+                else:
+                    out.append('\ufffd')
+                i += 2
+                continue
+        # truncated or lone byte — replacement char, same as errors=replace
+        out.append('\ufffd')
+        i += 1
+    return ''.join(out)
+
+
 def text_of(operand):
-    """Decode a 0x11 text operand to CP932, losslessly (surrogateescape for
-    the rare non-CP932 byte)."""
+    """Decode a 0x11 text operand to CP932, losslessly — EUDC byte pairs are
+    mapped into the PUA rather than replaced (see decode_cp932_eudc)."""
     if isinstance(operand, bytes):
-        return operand.decode('cp932', errors='replace')
+        return decode_cp932_eudc(operand)
     return operand
 
 
@@ -214,3 +333,14 @@ def iter_text_ops(ops):
     for off, opcode, operand in ops:
         if opcode == 0x11:
             yield off, text_of(operand)
+
+
+def jump_target(off, operand):
+    """Absolute target of a 0x03/0x04 jump op at ``off`` carrying ``operand``.
+
+    Recovered from smartadv.dll FUN_10009790: the u32 operand is relative to
+    the position of the e4 tag byte — the byte immediately after the opcode
+    (``off + 1``).  Validated 87,756/87,756 on the pia1 corpus (the four
+    seeming exceptions target a 0x12 line-marker byte, which the fetch loop
+    skips — still an instruction boundary)."""
+    return operand + off + 1

@@ -101,6 +101,73 @@ class MesParseTests(unittest.TestCase):
         self.assertEqual(ops[0][1], 0x13)
         self.assertEqual(ops[0][2], [('u8', 0x2a)])
 
+    def test_smartadv_extension_ops_parse(self):
+        # smartadv ceiling 0x7e: 0x7c/0x7d parse as parameterized ops with
+        # the same self-delimiting operand scan (sub-opcode u8 first for 7d)
+        body = bytes([0x7d, 0xe2, 9, 0xe2, 0]) + bytes([0x7c]) + b'\x02'
+        data = build_mes(body, b'SmartAdv 1.00  \0')
+        profile, ops = parse_script(data)
+        self.assertEqual(profile, 'smartadv')
+        self.assertEqual(ops[0][1], 0x7d)
+        self.assertEqual(ops[0][2], [('u8', 9), ('u8', 0)])
+        self.assertEqual(ops[1][1], 0x7c)
+
+    def test_smartadv_ceiling_default_per_profile(self):
+        # the same bytes fail under advwin32 but pass under smartadv —
+        # the ceiling is profile-selected, not global
+        body = bytes([0x7d, 0xe2, 1]) + b'\x02'
+        with self.assertRaises(ParseError):
+            parse_script(build_mes(body, b'ADVWin32 1.00  \0'))
+        profile, ops = parse_script(build_mes(body, b'SmartAdv 1.00  \0'))
+        self.assertEqual(ops[0][1], 0x7d)
+
+    def test_smartadv_ceiling_still_enforced(self):
+        # 0x7f is beyond even the smartadv ceiling (the interpreter's
+        # handler table is 0x7f entries 0x00-0x7e)
+        body = bytes([0x7f, 0xe2, 1]) + b'\x02'
+        with self.assertRaises(ParseError):
+            parse_script(build_mes(body, b'SmartAdv 1.00  \0'))
+
+    def test_jump_target_base(self):
+        # jump target = operand + position of the e4 tag byte (off+1),
+        # recovered from smartadv.dll FUN_10009790 and boundary-validated
+        # 87,756/87,756 on the pia1 corpus
+        from piaradish.mesparse import jump_target
+        data = build_mes(op_jmp(5) + b'\x02', b'SmartAdv 1.00  \0')
+        profile, ops = parse_script(data)
+        off, opcode, operand = ops[0]
+        self.assertEqual(jump_target(off, operand), 5 + off + 1)
+
+    def test_eudc_decodes_to_pua(self):
+        # game-font glyph pair 0xEC 0x41 (the corpus 'kiss heart' glyph)
+        # maps deterministically into the BMP private-use area rather than
+        # U+FFFD; standard text unaffected
+        from piaradish.mesparse import decode_cp932_eudc
+        self.assertEqual(decode_cp932_eudc('テスト'.encode('cp932')), 'テスト')
+        decoded = decode_cp932_eudc(b'\x82\xa0\xec\x41')
+        self.assertEqual(decoded[0], 'あ')
+        self.assertTrue(0xF000 <= ord(decoded[1]) <= 0xF4FF)
+        # deterministic + distinct per byte pair
+        self.assertNotEqual(decode_cp932_eudc(b'\xec\x41'), decode_cp932_eudc(b'\xec\x4a'))
+        # no replacement chars anywhere in the corpus glyph pairs
+        self.assertNotIn('\ufffd', decode_cp932_eudc(b'\xec\x41\xeb\xbd\x85\x41'))
+
+    def test_eudc_roundtrip_distinct(self):
+        # every unmapped byte pair gets a distinct private-use codepoint
+        from piaradish.mesparse import _eudc_pua
+        seen = set()
+        for lead in (0xEB, 0xEC, 0xEF):
+            for trail in (0x40, 0x41, 0x4A, 0xBD, 0xFA):
+                pua = _eudc_pua(lead, trail)
+                self.assertIsNotNone(pua)
+                self.assertNotIn(pua, seen)
+                seen.add(pua)
+        # the standard-area hole maps to its documented slot, distinct
+        # from the game-font rows
+        hole = _eudc_pua(0x85, 0x41)
+        self.assertEqual(hole, 0xF240)
+        self.assertNotIn(hole, seen)
+
 
 class BackendInterfaceTests(unittest.TestCase):
     def test_abstract_backend_unimplemented(self):
