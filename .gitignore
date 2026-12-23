@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+
+# Local game data, extraction workspaces, and evidence must never be committed.
+workspace/
+game-sources/
+evidence/
+dist/
+*.mrg
+*.mes
+*.mcg
+*.v
