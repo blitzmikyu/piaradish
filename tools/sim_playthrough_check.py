@@ -34,7 +34,7 @@ while steps < 3000 and not p.done:
             p.pump_modal_input('key', vk=VK_DOWN)   # to Recreation
             p.pump_modal_input('key', vk=VK_RETURN) # open child
             screens_driven += 1
-        elif type(scr).__name__ == 'SimpleChoiceScreen':
+        elif type(scr).__name__ == 'ConfirmStripScreen':
             p.pump_modal_input('key', vk=VK_DOWN)   # rest option
             p.pump_modal_input('key', vk=VK_RETURN)
         else:

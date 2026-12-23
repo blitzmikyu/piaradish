@@ -159,11 +159,21 @@ class InteractivePlayer:
         if kind == 'room':
             scr = self.screen_host.enter_room_menu()
         elif kind == 'schedule':
-            scr = self.screen_host.enter_schedule(
-                self.core.state.ints[0x1e], self.core.state.ints[0x1f])
+            # the scene passes explicit (month, day) args — use them (they
+            # are the week being edited, usually the current Saturday)
+            a = ent['args']
+            month = a[0] if len(a) > 0 and isinstance(a[0], int) and a[0] in (7, 8) \
+                else self.core.state.ints[0x1e]
+            day = a[1] if len(a) > 1 and isinstance(a[1], int) and 1 <= a[1] <= 31 \
+                else self.core.state.ints[0x1f]
+            scr = self.screen_host.enter_schedule(month, day)
         elif kind == 'scheduleLook':
-            scr = self.screen_host.enter_schedule_look(
-                self.core.state.ints[0x1e], self.core.state.ints[0x1f])
+            a = ent['args']
+            month = a[0] if len(a) > 0 and isinstance(a[0], int) and a[0] in (7, 8) \
+                else self.core.state.ints[0x1e]
+            day = a[1] if len(a) > 1 and isinstance(a[1], int) and 1 <= a[1] <= 31 \
+                else self.core.state.ints[0x1f]
+            scr = self.screen_host.enter_schedule_look(month, day)
         else:
             self.pending_screens.pop(0)
             self._present_next_screen()

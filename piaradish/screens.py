@@ -26,11 +26,16 @@ decompilation corpus at the REA evidence ids of the phase-4 session):
   Clicking a main item writes its 1-based index to ints[0x6e] and opens the
   child menu (`childMenuManager`); the child menu either produces the final
   action or cancels back.
-* scene-side consumption (validated through the phase-2 executor):
-  ints[0x6e] 1=recreation, 2=rest, 3=study, 4=jogging, 5=call, 6=move
-  (destination in ints[0x70], 0..12 mapping to the sc_mv* scene family),
-  7=item use, 8=system.  The day-ending rest action is what the default
-  headless policy picks.
+* scene-side consumption (validated through the phase-2 executor): the
+  menu scenes switch on ints[0x6e] routing to sc_commonRecreation /
+  sc_commonStudy / sc_p3call1a / the sc_mv* destination family (move
+  destination in ints[0x70], 0..12) — the exact action-id-to-scene-case
+  arithmetic is the compiler's jump-table shape, documented-not-fully-
+  transcribed; what the executor validates end-to-end is that the action
+  id written here produces the correct downstream scene flow, and the
+  day-ending default (the phase-2 rest policy) crosses calendar days.
+  The fine-grained play/rest distinction inside the recreation submenu
+  is a documented follow-up (restMenu item semantics).
 * schedule editor semantics: the 6.7KB main function at 0x10066590 plus its
   init at 0x10066400 — a seven-day editor over the schedule blocks
   ints[0xc8+3*(daynum+i)+{0,1,2}] = {edited, jobTime, job} with per-day
@@ -276,29 +281,29 @@ class RoomMenuScreen(Screen):
 
     # -- child menu construction: the semantic core of each action ---------
     def _open_child(self, action):
+        # restMenu/studyMenu/joggingMenu decompile fact (0x1005a2f0 family):
+        # these are SINGLE-ITEM confirm strips, not choice menus — one frmr
+        # plate with one text object; clicking the strip confirms the action
+        # (the menu exits with the action standing in ints[0x6e]); escape or
+        # clicking the parent button behind cancels back to the main menu.
         if action == 1:    # Data -> status/character viewer
             self.child = DataMenuScreen(self.core, self.assets)
-        elif action == 2:  # Recreation
-            self.child = SimpleChoiceScreen(
-                self.core, self.assets, 'recreation',
-                [('遊ぶ', 1), ('休む', 2)],  # play / rest — rest ends the day
-                art='frmr0010')
-        elif action == 3:  # Study
-            self.child = SimpleChoiceScreen(
-                self.core, self.assets, 'study',
-                [('勉強する', 1), ('やめる', 0)], art='frmr0010')
-        elif action == 4:  # Jogging
-            self.child = SimpleChoiceScreen(
-                self.core, self.assets, 'jogging',
-                [('ジョギングする', 1), ('やめる', 0)], art='frmr0010')
+        elif action == 2:  # Recreation -> confirm strip
+            self.child = ConfirmStripScreen(
+                self.core, self.assets, 'recreation', '遊ぶ', art='frmr0010')
+        elif action == 3:  # Study -> confirm strip
+            self.child = ConfirmStripScreen(
+                self.core, self.assets, 'study', '勉強する', art='frmr0010')
+        elif action == 4:  # Jogging -> confirm strip
+            self.child = ConfirmStripScreen(
+                self.core, self.assets, 'jogging', 'ジョギングする', art='frmr0010')
         elif action == 5:  # Call -> heroine picker; result to ints[0x71]
             self.child = CallMenuScreen(self.core, self.assets)
         elif action == 6:  # Move -> destination picker; result to ints[0x70]
             self.child = MoveMenuScreen(self.core, self.assets)
         elif action == 7:  # Item
-            self.child = SimpleChoiceScreen(
-                self.core, self.assets, 'item',
-                [('アイテムを使う', 1), ('やめる', 0)], art='frmr0010')
+            self.child = ConfirmStripScreen(
+                self.core, self.assets, 'item', 'アイテムを使う', art='frmr0010')
         elif action == 8:  # System -> save/load/config/quit
             self.child = SystemMenuScreen(self.core, self.assets)
         else:
@@ -404,8 +409,59 @@ class RoomMenuScreen(Screen):
 
 
 # ---------------------------------------------------------------------------
-# simple two/three-choice child menus (recreation/study/jogging/item)
+# single-item confirm strips (recreation/study/jogging/item child menus)
 # ---------------------------------------------------------------------------
+
+class ConfirmStripScreen(Screen):
+    """The single-item confirm strip shared by restMenu/studyMenu/joggingMenu
+    (decompile 0x1005a2f0 family): one frmr strip plate with one text object;
+    confirm (click/enter) executes the action — the room menu exits with the
+    action standing in ints[0x6e]; escape cancels back to the main menu.
+    The original draws the caption text programmatically into the strip
+    surface; the label here is the evidenced action name."""
+
+    def __init__(self, core, assets=None, kind='confirm', caption='ＯＫ', art=None):
+        super().__init__(core, assets)
+        self.kind = kind
+        self.caption = caption
+        self.art = art
+        self.x = W - 320
+        self.y = 300
+
+    def handle_key(self, vk):
+        from .presentation import VK_RETURN, VK_SPACE, VK_ESCAPE
+        if vk in (VK_RETURN, VK_SPACE):
+            self.result = 1      # confirmed: action stands
+            self.done = True
+        elif vk == VK_ESCAPE:
+            self.result = 'cancel'
+            self.done = True
+
+    def handle_pointer(self, x, y, button, down):
+        if not down or button != 1:
+            return
+        if self.x <= x < self.x + 290 and self.y <= y < self.y + 32:
+            self.result = 1
+            self.done = True
+        else:
+            # clicking outside the strip cancels (the original treats clicks
+            # on the parent menu button behind as the cancel path)
+            self.result = 'cancel'
+            self.done = True
+
+    def render(self, fr):
+        arr = self.assets.image(self.art) if self.art else None
+        x, y = self.x, self.y
+        if arr is not None:
+            ah, aw = arr.shape[:2]
+            third = aw // 3 if aw % 3 == 0 else aw
+            src = arr[:, :third] if aw % 3 == 0 else arr
+            fr.blit(np.ascontiguousarray(src), src.shape[1], src.shape[0], x, y)
+            _draw_text(fr, self.caption, x + 20, y + 3, size=17, fill=(255, 255, 255))
+        else:
+            fr.px[y:y + 32, x:x + 290, :3] = (60, 110, 200)
+            _draw_text(fr, self.caption, x + 20, y + 5, size=17, fill=(255, 255, 255))
+
 
 class SimpleChoiceScreen(Screen):
     """The small slide-in confirm sub-menus (restMenu/studyMenu/joggingMenu
