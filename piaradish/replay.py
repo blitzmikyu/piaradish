@@ -26,7 +26,7 @@ from __future__ import annotations
 import difflib
 
 from .enginecore import EngineCore
-from .interp import Executor
+from .backends.scenedll import ScenedllBackend
 from .oracle import Oracle
 
 DROP = {'ctx.update', 'strs.at', 'str.assign', 'ints.at'}
@@ -57,8 +57,12 @@ def _oracle_seq(img, scene, answers):
 def _exec_seq(img, scene, answers):
     core = EngineCore()
     core.answers.update(answers)
-    ex = Executor(img, core)
-    meta = ex.run_scene(scene)
+    # executor driven through the backend interface: the abstraction is the
+    # validated path, not a bypass (see docs/pia-carrot-engine-plan.md the
+    # unified-architecture reframe — the abstraction must not be pia3-shaped
+    # in disguise, and the proof starts with pia3 itself running through it)
+    backend = ScenedllBackend(img, core)
+    meta = backend.run_unit(scene)
     seq = []
     for t in core.trace:
         nm = t['name']

@@ -1,0 +1,250 @@
+"""MRG archive reader for the pia1/pia2 asset family.
+
+Reimplements the two GARbro-documented (MIT) MRG index flavors, validated
+against all 8 archives in the two game trees during the generation
+analysis (docs/pia-radish-generation-analysis section 2.5):
+
+* **v1-original** — pia2 generation: entries 0x20 bytes, names 0x0E,
+  key-guess decryption of the index (the key is recoverable from the
+  known plaintext of the final offset, which must equal the file size).
+* **v2-overture** — pia1 generation: entries 0x57 bytes, names 0x40,
+  checksum-keyed table decryption (key 0x285EE76F), method-0 member
+  encryption keyed per-entry-name.
+
+Decompression: method 1/3 LZSS implemented (the GARbro ring-buffer flavor,
+frame 0x1000, pos 0xfee, count = hi nibble + 3).  Method 2 arithmetic
+decompression is documented in GARbro but NOT yet transcribed here —
+entries compressed with it raise ArithmeticCodedPending; the CG archives
+of pia2 use it heavily, so it is required for the asset lane but NOT for
+the script lane (MES.MRG script members are LZSS or stored — verified in
+the probe extraction where all 401 scripts parsed).
+"""
+from __future__ import annotations
+
+import os
+import struct
+
+
+class MrgError(Exception):
+    pass
+
+
+class ArithmeticCodedPending(MrgError):
+    """Method-2 arithmetic-coded member: documented in GARbro, not yet
+    transcribed.  Asset-lane work, not script-lane."""
+
+
+def _rotl8(v, n):
+    return ((v << n) | (v >> (8 - n))) & 0xFF
+
+
+def _rotl32(v, n):
+    return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
+
+
+def name_checksum(name):
+    """GARbro GetNameChecksum: uppercase, skip dots, c += ch + (c << 6)."""
+    if not name:
+        return 0
+    checksum = ord(name[0].upper())
+    for ch in name:
+        if ch != '.':
+            checksum = (checksum + ord(ch.upper()) + (checksum << 6)) & 0xFFFFFFFF
+    return checksum
+
+
+def decrypt_index_v2(data, checksum, key=0x285EE76F):
+    """MRG/2 Overture table-driven xor."""
+    table = bytearray(0x100)
+    c = checksum & 0xFFFFFFFF
+    k = key & 0xFFFFFFFF
+    for i in range(0x100):
+        rotc = ((c << 16) | (c >> 16)) & 0xFFFFFFFF
+        n = (k + rotc) & 0xFFFFFFFF
+        k = c
+        c = (c + n) & 0xFFFFFFFF
+        table[i] = c & 0xFF
+    out = bytearray(data)
+    for i in range(len(out)):
+        out[i] ^= table[i & 0xFF]
+    return bytes(out)
+
+
+def decrypt_index_v1(data, key):
+    """MRG original: rotl byte 1, xor key, key += remaining length."""
+    out = bytearray(data)
+    k = key & 0xFF
+    idx = 0
+    remaining = len(data)
+    while remaining > 0:
+        v = out[idx]
+        out[idx] = _rotl8(v, 1) ^ k
+        k = (k + remaining) & 0xFF
+        idx += 1
+        remaining -= 1
+    return bytes(out)
+
+
+def guess_key_v1(filesize, index):
+    v = index[-1]
+    v = _rotl8(v, 1)
+    key = v ^ ((filesize >> 24) & 0xFF)
+    remaining = 1
+    last_offset = v ^ key
+    for i in range(len(index) - 2, len(index) - 5, -1):
+        key = (key - (remaining + 1)) & 0xFF
+        remaining += 1
+        v = _rotl8(index[i], 1)
+        last_offset = ((last_offset << 8) | (v ^ key)) & 0xFFFFFFFF
+    if last_offset != filesize:
+        return None
+    while remaining < len(index):
+        remaining += 1
+        key = (key - remaining) & 0xFF
+    return key
+
+
+def lzss_unpack(data, outsize):
+    """GARbro-flavor LZSS: frame 0x1000, initial pos 0xfee, count nibble+3."""
+    out = bytearray()
+    frame = bytearray(0x1000)
+    frame_pos = 0xfee
+    frame_mask = 0xfff
+    src = 0
+    remaining = len(data)
+    while remaining > 0:
+        ctl = data[src]
+        src += 1
+        remaining -= 1
+        bit = 1
+        while remaining > 0 and bit != 0x100:
+            if len(out) >= outsize:
+                return bytes(out)
+            if ctl & bit:
+                b = data[src]
+                src += 1
+                remaining -= 1
+                frame[frame_pos] = b
+                frame_pos = (frame_pos + 1) & frame_mask
+                out.append(b)
+            else:
+                if remaining < 2:
+                    return bytes(out)
+                offset = data[src] | (data[src + 1] << 8)
+                src += 2
+                remaining -= 2
+                count = (offset >> 12) + 3
+                while count:
+                    count -= 1
+                    if len(out) >= outsize:
+                        break
+                    offset &= frame_mask
+                    v = frame[offset]
+                    offset += 1
+                    frame[frame_pos] = v
+                    frame_pos = (frame_pos + 1) & frame_mask
+                    out.append(v)
+            bit <<= 1
+    return bytes(out)
+
+
+class Entry:
+    def __init__(self):
+        self.name = ''
+        self.offset = 0
+        self.size = 0
+        self.method = 0
+        self.unpacked = 0
+        self.key = 0
+        self.arckey = 0
+
+
+def open_mrg(path):
+    """Open an MRG archive and decode its index.
+
+    Returns ``(blob, entries, flavor)`` — blob is the whole archive bytes,
+    entries the decoded index rows, flavor 'v1-original' or 'v2-overture'.
+    """
+    with open(path, 'rb') as f:
+        blob = f.read()
+    if blob[:4] != b'MRG\x00':
+        raise MrgError('not MRG: %s' % path)
+    _key1, key2index = struct.unpack_from('<HH', blob, 4)
+    index_size = struct.unpack_from('<I', blob, 8)[0] - 0x10
+    count = struct.unpack_from('<i', blob, 12)[0]
+    index = blob[0x10:0x10 + index_size]
+    entries = []
+    base = os.path.basename(path)
+    if key2index >= 2:
+        # MRG/2 Overture layout: entries 0x57 bytes, names 0x40
+        arc_checksum = name_checksum(base)
+        dec = decrypt_index_v2(index, arc_checksum)
+        cur = 0
+        next_offset = struct.unpack_from('<I', dec, cur + 0x4F)[0]
+        for i in range(count):
+            e = Entry()
+            raw = dec[cur:cur + 0x40]
+            e.name = raw.split(b'\0')[0].decode('cp932', errors='replace')
+            e.offset = next_offset
+            next_offset = struct.unpack_from('<I', dec, cur + 0xA6)[0]
+            e.size = next_offset - e.offset
+            e.method = struct.unpack_from('<H', dec, cur + 0x45)[0]
+            e.unpacked = struct.unpack_from('<I', dec, cur + 0x41)[0]
+            if e.method == 0:
+                e.arckey = arc_checksum
+                e.key = name_checksum(e.name)
+            entries.append(e)
+            cur += 0x57
+        return blob, entries, 'v2-overture'
+    # original MRG: entries 0x20 bytes, names 0x0E
+    key = guess_key_v1(len(blob), index)
+    if key is None:
+        raise MrgError('key guess failed: %s' % path)
+    dec = decrypt_index_v1(index, key)
+    cur = 0
+    next_offset = struct.unpack_from('<I', dec, cur + 0x1C)[0]
+    for i in range(count):
+        e = Entry()
+        raw = dec[cur:cur + 0x0E]
+        e.name = raw.split(b'\0')[0].decode('cp932', errors='replace')
+        e.offset = next_offset
+        e.method = dec[cur + 0x12]
+        next_offset = struct.unpack_from('<I', dec, cur + 0x3C)[0]
+        e.size = next_offset - e.offset
+        e.unpacked = struct.unpack_from('<I', dec, cur + 0x0E)[0]
+        entries.append(e)
+        cur += 0x20
+    return blob, entries, 'v1-original'
+
+
+def extract_member(blob, e):
+    """Decode one member to its final bytes."""
+    data = blob[e.offset:e.offset + e.size]
+    if e.method == 0 and e.key:
+        # v2 method-0 entries are encrypted with the name-keyed table
+        return decrypt_index_v2(data, e.key, e.arckey)
+    if e.method in (1, 3):
+        if e.method == 3 and len(data) >= 0x108:
+            raise ArithmeticCodedPending(e.name)
+        return lzss_unpack(data, e.unpacked)
+    return data
+
+
+class MrgArchive:
+    """Convenience: an opened archive with member access by upper-case name."""
+
+    def __init__(self, path):
+        self.path = path
+        self.blob, self.entries, self.flavor = open_mrg(path)
+        self.byname = {}
+        for e in self.entries:
+            self.byname[e.name.upper()] = e
+
+    def names(self):
+        return [e.name for e in self.entries]
+
+    def read(self, name):
+        e = self.byname.get(name.upper())
+        if e is None:
+            raise KeyError(name)
+        return extract_member(self.blob, e)

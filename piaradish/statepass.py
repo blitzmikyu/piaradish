@@ -17,7 +17,7 @@ from __future__ import annotations
 import difflib
 
 from .enginecore import EngineCore
-from .interp import Executor
+from .backends.scenedll import ScenedllBackend
 from .oracle import Oracle
 from .replay import DROP, squash, CONTENT
 
@@ -79,8 +79,8 @@ def _exec_seq_state(img, scene, answers, ints):
     core.answers.update(answers)
     for k, v in ints.items():
         core.state.set_ints(k, v)
-    ex = Executor(img, core)
-    meta = ex.run_scene(scene)
+    backend = ScenedllBackend(img, core)
+    meta = backend.run_unit(scene)
     seq = []
     for t in core.trace:
         nm = t['name']

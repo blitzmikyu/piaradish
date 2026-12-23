@@ -836,50 +836,25 @@ class Executor:
 
 
 class HostDriver:
-    """The headless game loop: scene chain + native-screen policy.
+    """Backward-compatible adapter: the original phase-2 host surface.
 
-    Drives the executor scene-to-scene following the epilogue mailbox,
-    exactly like the original pia3.exe host: run the current scene, read the
-    next-scene name the scene wrote, repeat.  Native screens are stubbed
-    per the lane policy (see runtime/piaradish/README): they return the
-    driver's scripted answers, which for the calendar-critical screens
-    (player's room menu) pick the documented progression action.
+    The host loop itself moved to :class:`piaradish.host.ChainHost`, which
+    is backend-agnostic; this adapter preserves the phase-2 construction
+    shape ``HostDriver(img, core)`` by wrapping img/core in the scenedll
+    backend and delegating.  Behaviour is unchanged — the chain metadata
+    and termination rules are the same rules ChainHost implements (they
+    were extracted from here verbatim).
     """
 
     def __init__(self, img: ScenarioImage, core: EngineCore | None = None):
+        from .backends.scenedll import ScenedllBackend
+        from .host import ChainHost
         self.img = img
         self.core = core or EngineCore()
+        self.backend = ScenedllBackend(img, self.core)
+        self._host = ChainHost(self.backend)
         self.max_scenes = 400
 
     def run(self, start_scene, answers=None):
-        core = self.core
-        if answers:
-            core.answers.update(answers)
-        chain = []
-        scene = start_scene
-        for i in range(self.max_scenes):
-            if scene not in self.img.S.byname:
-                chain.append({'scene': scene, 'error': 'missing-export'})
-                break
-            core.state.next_scene = None
-            ex = Executor(self.img, core)
-            meta = ex.run_scene(scene)
-            # frame boundary: apply deferred engine requests, exactly where
-            # the original applies the PiaSystem 0x114c pending updates
-            if core.state.pending_time:
-                core.state.ints[0x20], core.state.ints[0x21] = core.state.pending_time
-                core.state.pending_time = None
-                meta['pending_applied'] = True
-            meta['day'] = (core.state.ints[0x1e], core.state.ints[0x1f])
-            meta['time'] = (core.state.ints[0x20], core.state.ints[0x21])
-            chain.append(meta)
-            nxt = core.state.next_scene
-            if not nxt or nxt == scene and meta['exit'] != 'ret':
-                break
-            if not nxt:
-                break
-            scene = nxt
-            if core.state.next_dll and core.state.next_dll != 'scenario.dll':
-                chain.append({'scene': scene, 'error': 'foreign-dll:' + str(core.state.next_dll)})
-                break
-        return chain
+        self._host.max_scenes = self.max_scenes
+        return self._host.run(start_scene, answers)
