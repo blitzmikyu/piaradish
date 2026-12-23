@@ -7,9 +7,9 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from pia_mes_translation_batch import (
+from tools.pia_mes_translation_batch import (
     NAME_TOKEN, assemble_lines_precise, calendar_meta, extract_script_rows,
     stable_row_id,
 )

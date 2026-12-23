@@ -13,7 +13,7 @@ import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from piaradish.peimage import demangle_short  # noqa: E402
 from piaradish.textexport import stable_row_id, safe_token, scene_message_rows  # noqa: E402

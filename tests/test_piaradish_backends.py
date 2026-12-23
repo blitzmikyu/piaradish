@@ -13,7 +13,7 @@ import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from piaradish.backend import ExecutionBackend  # noqa: E402
 from piaradish.enginecore import EngineCore  # noqa: E402
