@@ -427,6 +427,177 @@ class MesVmBackendTests(unittest.TestCase):
         self.assertEqual(be.core.state.next_scene, 'NEXT.MES')
 
 
+def build_smartmes(ops_bytes):
+    """Synthetic SmartAdv-profile script."""
+    return build_mes(ops_bytes, b'SmartAdv 1.00  \0')
+
+
+class SmartAdvExecutionTests(unittest.TestCase):
+    """Game-data-free unit tests for the pia1 SmartAdv execution semantics
+    — the structured-generation recovery documented in
+    docs/pia1-smartadv-semantics.md."""
+
+    def _backend_with(self, scripts):
+        from piaradish.backends.mesvm import MesVmBackend
+
+        class MemArchive:
+            flavor = 'synthetic'
+
+            def __init__(self, scripts):
+                self._s = scripts
+                self.byname = {k.upper(): k for k in scripts}
+
+            def names(self):
+                return list(self._s)
+
+            def read(self, key):
+                return self._s[self.byname[key.upper()]]
+
+        return MesVmBackend(MemArchive(scripts), EngineCore())
+
+    def test_op7c_consumes_inlined_text(self):
+        # the display-context op inlines the following text op(s) — they
+        # emit once (through the speaker surface) and are consumed, not
+        # re-executed.  Shape: 0x7c → 0x03-hop → 0x11 → 0x05
+        body = (op_param(0x7c, (0xe8, b'\x01\x00'), (0xe6, b'\x00\x04'), (0xe4, b'\x00\x00\x00\x00'))
+                + op_jmp(0)  # the scan-protocol hop — consumed
+                + op_text('セリフ'.encode('cp932'))
+                + b'\x05'
+                + op_text('次'.encode('cp932'))
+                + b'\x02')
+        be = self._backend_with({'T.MES': build_smartmes(body)})
+        meta = be.run_unit('T.MES')
+        msgs = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(msgs, ['セリフ', '次'])
+        self.assertEqual(meta['exit'], 'end-op')
+
+    def test_op7d_records_subop(self):
+        # the extension family records per sub-op without stopping
+        body = (bytes([0x7d, 0xe2, 0x00, 0xe2, 0x00])  # sub 0 display-flush
+                + bytes([0x7d, 0xe2, 0x02, 0xe2, 0x01])  # sub 2 music play
+                + b'\x02')
+        be = self._backend_with({'T.MES': build_smartmes(body)})
+        meta = be.run_unit('T.MES')
+        self.assertEqual(meta['exit'], 'end-op')
+        self.assertEqual(meta['census'].get('subext:00'), 1)
+        self.assertEqual(meta['census'].get('subext:02'), 1)
+
+    def test_var_test_op23_vare6(self):
+        # op23 vare6 loads the flag into the condition register — the
+        # threading pattern: flags[16]=1; op23 vare6:16; op03 jumps
+        body = (b'\x13\xe6\x10\x00\xe2\x01\xcb\x01'  # flags[16] = 1
+                + b'\x23\xe6\x10\x00'                # op23 vare6:16
+                + b'\x02')
+        be = self._backend_with({'T.MES': build_smartmes(body)})
+        be.run_unit('T.MES')
+        self.assertEqual(be.vm.cond, 1)
+
+    def test_op14_false_scan_skips_body(self):
+        # op14 FALSE scan-skips the case body to past the closing 0x05 —
+        # the cascade mechanics.  Layout: op14(false-test) body-text 05
+        # after-text — only the after-text emits.
+        inner = op_text('スキップ'.encode('cp932'))
+        after = op_text('着地'.encode('cp932'))
+        # op14: vare7(9) u8(1) opc3 — ints[9]==1 false at zero state
+        cond = b'\x14\xe7\x09\x00\xe2\x01\xc3\x01'
+        body = cond + inner + b'\x05' + after + b'\x02'
+        be = self._backend_with({'T.MES': build_smartmes(body)})
+        be.run_unit('T.MES')
+        msgs = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(msgs, ['着地'])
+
+    def test_op14_true_falls_into_body(self):
+        inner = op_text('本文'.encode('cp932'))
+        after = op_text('次'.encode('cp932'))
+        # ints[9]=1 first, then op14 tests ints[9]==1 — true
+        cond = (b'\x13\xe7\x09\x00\xe2\x01\xcb\x01'
+                b'\x14\xe7\x09\x00\xe2\x01\xc3\x01')
+        body = cond + inner + b'\x05' + after + b'\x02'
+        be = self._backend_with({'T.MES': build_smartmes(body)})
+        be.run_unit('T.MES')
+        msgs = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(msgs, ['本文', '次'])
+
+    def test_op25_scan_neutral(self):
+        # the cascade alternator passes through — op25 then the chain
+        body = (b'\x25'
+                + op_text('後'.encode('cp932'))
+                + b'\x02')
+        be = self._backend_with({'T.MES': build_smartmes(body)})
+        meta = be.run_unit('T.MES')
+        msgs = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(msgs, ['後'])
+        self.assertEqual(meta['exit'], 'end-op')
+
+    def test_op28_proceeds_fallthrough(self):
+        # the input-dispatch proceed shape: no steering answer — fall
+        # through past the op into the scene body
+        body = (op_param(0x28, (0xe4, b'\x00\x00\x00\x00'))
+                + op_text('シーン'.encode('cp932'))
+                + b'\x02')
+        be = self._backend_with({'T.MES': build_smartmes(body)})
+        meta = be.run_unit('T.MES')
+        msgs = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(msgs, ['シーン'])
+        self.assertEqual(meta['exit'], 'end-op')
+
+    def test_op2d_chains_through_strs4(self):
+        # the corpus chain shape: strs[4] = 'NAME' + '.mes'; op2d vare8:4
+        # writes the mailbox
+        body = (b'\x13\xe8\x04\x00\xe5NEXT\0\xe5.mes\0\xbb\xcb\x01'
+                + b'\x2d\xe8\x04\x00'
+                + b'\x02')
+        be = self._backend_with({'T.MES': build_smartmes(body), 'NEXT.MES': build_smartmes(b'\x02')})
+        be.run_unit('T.MES')
+        self.assertEqual(be.core.state.next_scene.lower(), 'next.mes')
+
+    def test_module_bind_enter_return(self):
+        # op2a vare8/u8 binds and enters the module; op2c returns
+        mod = build_smartmes(op_text('モジュール'.encode('cp932')) + b'\x2c' + b'\x02')
+        main = build_smartmes(
+            b'\x13\xe8\x05\x00\xe5M.MEC\0\xcb\x01'  # strs[5] = 'M.MEC'
+            + op_param(0x2a, (0xe8, b'\x05\x00'), (0xe2, b'\x01'))  # bind+enter slot 1
+            + op_text('呼び出し後'.encode('cp932'))
+            + b'\x02')
+        be = self._backend_with({'MAIN.MES': main, 'M.MEC': mod})
+        meta = be.run_unit('MAIN.MES')
+        msgs = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(msgs, ['モジュール', '呼び出し後'])
+        self.assertEqual(be.modules[1], 'M.MEC')
+
+    def test_jump_marker_target(self):
+        # jump onto a 0x12 line-marker byte resolves to the following
+        # instruction (the fetch-skip shape)
+        skip = op_text('スキップ'.encode('cp932'))
+        land = op_text('着地'.encode('cp932'))
+        # hand-assemble: jump target lands one byte before the landing op
+        # (the marker position)
+        target = (0x20 + 6 + len(skip)) - (0x20 + 1) - 1
+        script = build_smartmes(op_jmp(target) + skip + land + b'\x02')
+        be = self._backend_with({'T.MES': script})
+        be.vm.cond = 1
+        meta = be.run_unit('T.MES')
+        self.assertEqual(meta['jumps_taken'], 1)
+        msgs = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(msgs[0], '着地')
+
+    def test_full_line_emission_shape(self):
+        # the corpus display-unit shape end-to-end: speaker assign,
+        # 0x7c context, text, flush — messages carry the text exactly
+        body = (b'\x13\xe8\x01\x00\xe5\xe7\x9e\x85\x8a\xe9\x82\xcc\x90\xba\0\xcb\x01'  # strs[1]='心の声'
+                + op_param(0x7c, (0xe8, b'\x01\x00'), (0xe6, b'\x00\x04'), (0xe4, b'\x00\x00\x00\x00'))
+                + op_text('独り言'.encode('cp932'))
+                + b'\x05'
+                + bytes([0x7d, 0xe2, 0x00, 0xe2, 0x00])
+                + b'\x02')
+        be = self._backend_with({'T.MES': build_smartmes(body)})
+        meta = be.run_unit('T.MES')
+        msgs = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(msgs, ['独り言'])
+        names = [t for t in be.core.trace if t['name'] == 'PiaSystem.name']
+        self.assertTrue(names)
+
+
 class ScenedllBackendShapeTests(unittest.TestCase):
     def test_interface_surface(self):
         from piaradish.backends.scenedll import ScenedllBackend

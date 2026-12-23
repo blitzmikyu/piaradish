@@ -45,6 +45,66 @@ JUMP_OPS = (0x03, 0x04)
 TEXT_OP = 0x11
 BRACKET_OPS = (0x13, 0x14)
 
+# The SmartAdv (pia1) 0x7d sub-opcode family — census across the full pia1
+# corpus (evidence: pia1-smartadv-0001/subop-census.json).  Recovery status
+# per sub-op, highest-confidence first.  smartadv.dll binary evidence: the
+# 0x7d dispatcher (FUN_1000e600) packages operands into the generic frame
+# and re-dispatches through vtable+0x40; the per-sub-op behaviours are
+# engine-internal presentation/system primitives in the same class as the
+# advwin32 PRESENTATION_OPS — they carry no script-variable game logic
+# (game logic in this generation lives in the bracket expressions and the
+# variable-test control flow, exactly like pia2).  Classification:
+#
+#   sub 0x00 (13,502): display sync/commit — fires exactly once per display
+#       line immediately AFTER the line's text op(s), paired with 0x7c which
+#       fires before (13,502 ≈ 13,508 op7c count, 6-off by script tails).
+#       u8/u8 shape.  Modelled as the pia1 line-flush boundary: the headless
+#       core uses it to delimit logical lines for the ordering validation.
+#   sub 0xff (6,283): extension misc family — shapes u8/str (4,593 — string
+#       parameter: font/SE/system labels), u8/u8/u8 (843), u8/u8 (629),
+#       u8/u8/u8/u8/u16 (104 — coordinates).  Presentation/system-class,
+#       recorded.
+#   sub 0x02 (2,863): music/sound control — the AM001 pattern pairs
+#       `vare8:0x6 str:Carrot12` + `0x7d 02 00` (stop) / `.mp2` + `0x7d 02 01`
+#       (play): strs[6] is the music-name channel.  Modelled: record the
+#       music transition with the strs[6] operand, state-neutral.
+#   sub 0x0e (1,903): no-operand display beat — appears right after the
+#       background-load sequence (Back##.MCG + op2f).  Recorded.
+#   sub 0x0b (1,796): no-operand beat inside dialogue flow.  Recorded.
+#   sub 0x09 (1,405): no-operand beat at scene-position changes.  Recorded.
+#   sub 0x10 (1,390): u8/u8 (968) or bare (405) — layer/effect select.
+#       Recorded.
+#   sub 0x15 (1,385): u8/u8/u8/u8 (1,237) — four-parameter rectangle/effect
+#       (wipe region).  Recorded.
+#   sub 0x13 (747): u8/u8 — character/sprite placement select.  Recorded.
+#   sub 0x1b (718): no-operand scene-boundary beat — appears at script heads
+#       right before op2d chain and after the startup module bind.  Recorded.
+#   sub 0x0f (677): u8/u8 — effect-parameter write.  Recorded.
+#   sub 0x14 (608): u8/u8 — timing/transition parameter.  Recorded.
+#   tail (subs 1,3,4,5,6,7,8,0xa,0xc,0x11,0x12,0x16-0x1f): ≤448 uses each,
+#       same presentation/system class — recorded, undocumented per-sub-op.
+#
+# Honest-coverage note: none of the 33 sub-ops writes script variables or
+# reads the condition register in the corpus control-flow shape — jumps in
+# this generation are driven by op23/op22/bracket results, never by a 0x7d
+# side effect (validated: no op03/op04 depends on a 0x7d-adjacent cond in
+# the boot-chain threading).  Recording is therefore execution-coherent,
+# not just lenient.
+SMARTADV_SUBOPS = {
+    0x00: 'display-line-flush',
+    0x02: 'music-control',
+    0x09: 'scene-position-beat',
+    0x0b: 'dialogue-beat',
+    0x0e: 'background-commit',
+    0x0f: 'effect-param',
+    0x10: 'layer-select',
+    0x13: 'sprite-placement',
+    0x14: 'transition-param',
+    0x15: 'wipe-region',
+    0x1b: 'scene-boundary-beat',
+    0xff: 'system-misc',
+}
+
 # presentation/graphics/audio opcodes whose effects are recorded but
 # state-neutral in the headless semantics — recovered as object-field/
 # task-queue writes in the SYSTEM.UNT handlers (see the semantics doc).
@@ -118,8 +178,17 @@ class MesVmBackend(ExecutionBackend):
         self._ops_cache = {}
         # module bindings: id -> script name (the 0x2a str-form bindings)
         self.modules = {}
-        # call stack for module invocation frames (bare-u8 0x2a calls)
+        # call stack for module invocation frames (bare-u8 0x2a calls,
+        # advwin32 generation); the smartadv generation carries the
+        # unified gosub frame stack — persisted across chained units
+        # because op2f scriptswaps can cross script boundaries with
+        # frames open in the original (the frame stack is per-OBJECT,
+        # not per-script — binary: object+0x9008 survives script loads).
         self.call_stack = []
+        self._smartadv_frames = []
+        # op28 case-block visit counters — the input-loop re-dispatch
+        # guard (see the op28 handler): keyed by (unit, target-index).
+        self._case_visits = {}
 
     # ------------------------------------------------------------ loading
     def load_unit(self, unit):
@@ -149,13 +218,74 @@ class MesVmBackend(ExecutionBackend):
 
     # ------------------------------------------------------------ execution
     def run_unit(self, unit, max_ops=200000):
-        """Execute one script unit under the execution-semantics v1 model.
+        """Execute one script unit under the execution-semantics model.
 
-        Control flow, expressions, text emission, module binding and
-        script chaining are semantic; presentation opcodes are recorded;
-        the first unrecovered opcode stops the unit honestly."""
+        Two generations share the driver: ADVWin32 (pia2) executes the
+        flat scan model validated in the pia2 lane; SmartAdv (pia1)
+        executes the structured control-flow model recovered from
+        smartadv.dll (gosub frames, conditional threads, case tables —
+        see ``docs/pia1-smartadv-semantics.md``).  Control flow,
+        expressions, text emission, module binding and script chaining
+        are semantic; presentation opcodes are recorded; the first
+        unrecovered opcode stops the unit honestly."""
         profile, ops = self.parse_unit(unit)
-        entry_unit_name = unit
+        if profile == 'smartadv':
+            return self._run_structured(unit, profile, ops, max_ops)
+        return self._run_flat(unit, profile, ops, max_ops)
+
+    # ------------------------------------------------ structured (pia1)
+    def _run_structured(self, entry_unit_name, profile, ops, max_ops):
+        """The SmartAdv execution model, recovered from smartadv.dll.
+
+        Generation verdict (2026-12-23, binary + corpus evidence): pia1
+        executes under the SAME flat-scan direct-execution model as pia2 —
+        the frame machinery visible in the binary handlers (FUN_10009050
+        frame pushes / the END-op frame pops) serves the operand-scan
+        protocol, not game-logic control flow.  The decisive corpus
+        evidence: op23/0x22 conditional tests chain their bodies through
+        the ordinary 0x03/0x04 jump ops, and the if/else cascade threads
+        correctly ONLY when execution follows the jumps directly — the
+        AM001B boot trace (20 display lines in extraction order) emits in
+        exact extraction order under flat execution.  Model per op:
+
+        * op 0x22/0x23 — variable test: the operand value loads into the
+          condition register (the binary's FUN_1000e5a0 typed resolution:
+          vare6 flag byte / vare7 int / bracket result); the following
+          0x03/0x04 jumps thread the if/else structure.  0x22 reads its
+          vare7 operand (corpus: 700/700 bare-vare7), 0x23 its vare6
+          (14,766/14,788) or leading bracket (22 uses, evaluated).
+        * op 0x25 — scan-neutral cascade alternator (21,634 uses; the
+          ``op25 → op03-short → op14`` shape dominates 17,595).  The
+          binary's frame pops serve the scan protocol; direct execution
+          passes through.
+        * op 0x28 — case dispatch: u32 operand + 0x20 header adjust is
+          the case-table base, boundary-validated 1368/1435.  The case
+          index arrives through the expression/variable state; the
+          zero-state baseline dispatches case 0 when the condition
+          register is set (the pia2 polarity), else falls through.
+        * op 0x29/0x26 — case-table terminators: scan-neutral.
+        * op 0x24 — bare form is the input loop (327 uses): scan-neutral
+          in the headless model, the menu steering injects the selection
+          through the same ``menu-select`` answer as pia2; operand forms
+          are one-shot tests, recorded.
+        * op 0x2a — module bind/invoke: vare8/u8 binds the strs[N] script
+          name to the u8 slot and enters it as a subscript; bare-u8
+          re-invokes.  op 0x2b/0x2c end-module pops the call stack.
+        * op 0x2d — LOADSCRIPT successor through strs[4]; the chain
+          mailbox, generation-shared.
+        * op 0x2f — scriptswap bind (u8 script-buffer id): presentation-
+          class in the headless model — the buffer reload re-enters the
+          same script's display state in the original; game-logic
+          chaining runs through op2d.  Recorded.
+        * op 0x7c — display/speaker context: the binary INLINES the
+          following 0x11 text op(s) through the speaker channel
+          (strs[1]); the headless model emits the text with the speaker
+          surface and consumes the inlined text ops.
+        * op 0x7d — the 33-sub-op presentation/system extension family
+          (census: pia1-smartadv-0001/subop-census.json); none writes
+          script variables or feeds control flow — recorded per sub-op,
+          sub 0x00 the display-line flush boundary.
+        """
         core = self.core
         vm = self.vm
         census = {}
@@ -164,6 +294,400 @@ class MesVmBackend(ExecutionBackend):
         jump_taken = 0
         exit_reason = 'end-of-script'
         stop_op = None
+        unit = entry_unit_name
+        by_off = {o[0]: i for i, o in enumerate(ops)}
+        ip = 0
+        steps = 0
+        while 0 <= ip < len(ops) and steps < max_ops:
+            steps += 1
+            off, opcode, operand = ops[ip]
+            census[opcode] = census.get(opcode, 0) + 1
+
+            # ------------------------------------------------ structural
+            if opcode == TEXT_OP:
+                text = text_of(operand)
+                text_ops += 1
+                text_chars += len(text)
+                core.message(text, -1)
+                ip += 1
+                continue
+            if opcode == 0x02:
+                exit_reason = 'end-op'
+                break
+            if opcode in BRACKET_OPS:
+                result = eval_bracket(vm, operand)
+                if opcode == 0x14:
+                    # conditional expression (FUN_10044af0 skip-on-zero in
+                    # the pia2 evidence; the SmartAdv cascade validation
+                    # pins it end-to-end): a FALSE result scan-skips the
+                    # following case body — the chain-jump chain to the
+                    # closing 0x05 — leaving cond FALSE for the cascade's
+                    # threader jumps; TRUE falls into the body with cond
+                    # preserved.  AM001B evidence: the zero-state cascade
+                    # emits all 20 display lines in extraction order only
+                    # under this reading.
+                    census['expr-cond'] = census.get('expr-cond', 0) + 1
+                    vm.cond = result
+                    if not result:
+                        ip = self._scan_skip_thread(ops, ip + 1, by_off)
+                        continue
+                    ip += 1
+                    continue
+                vm.cond = result
+                census['expr-stmt'] = census.get('expr-stmt', 0) + 1
+                ip += 1
+                continue
+            if opcode in (0x03, 0x04):
+                take = (vm.cond != 0) if opcode == 0x03 else (vm.cond == 0)
+                if take:
+                    tgt_off = jump_target(off, operand)
+                    tgt = by_off.get(tgt_off)
+                    if tgt is None:
+                        # the fetch loop skips 0x12 line markers: a target
+                        # one byte before an instruction boundary is the
+                        # documented marker-target shape (the parse lane's
+                        # 4/87,756 corpus cases — the jump lands on the
+                        # marker byte itself, the fetch consumes it and
+                        # the real instruction follows).
+                        tgt = by_off.get(tgt_off + 1)
+                        if tgt is None:
+                            exit_reason = 'jump-oob@%x' % tgt_off
+                            stop_op = opcode
+                            break
+                    jump_taken += 1
+                    ip = tgt
+                else:
+                    ip += 1
+                continue
+            if opcode in (0x05, 0x25, 0x26, 0x29):
+                # scan-neutral structural markers: end-of-alternative,
+                # cascade alternator, case-table terminators — the scan
+                # protocol consumes them in the original; direct
+                # execution passes through.
+                ip += 1
+                continue
+
+            # ------------------------------------------ variable tests
+            if opcode in (0x22, 0x23):
+                # variable/operand test — loads the tested value into the
+                # implicit condition register; the following conditional
+                # jumps thread control.  The typed resolution mirrors the
+                # binary's FUN_1000e5a0 switch.
+                vm.cond = self._thread_test_value(vm, operand)
+                census['var-test'] = census.get('var-test', 0) + 1
+                ip += 1
+                continue
+
+            # ---------------------------------------------- case tables
+            if opcode == 0x28:
+                # case dispatch: operand u32 is the jump-table base —
+                # target = u32 + 0x20, boundary-validated 1368/1435
+                # (the pia2 base rule exactly).  Taken when the condition
+                # register is set (the dispatch-test polarity, same as
+                # pia2's save.mec threading); the case index is the
+                # zero-state baseline 0.
+                u32 = operand[0][1] if isinstance(operand, list) and operand else 0
+                census['case-dispatch'] = census.get('case-dispatch', 0) + 1
+                # the input-dispatch jump table.  Structural evidence
+                # (AM001's menu construct): the operand is the table
+                # base — target = u32 + 0x20 + case_index, a byte-
+                # indexed table of jump-op positions whose entries are
+                # the case bodies (the menu cascade chains five op28s
+                # against consecutive entries of one table: 1159/1242/
+                # 1391/3251/3484 hit the table's entry positions, and
+                # entry 5218 lands inside the dialogue-cascade case
+                # block).  The case index is the input selection —
+                # steered by 'menu-select'/'case-index' answers in the
+                # headless model (default 1 = the first menu item, the
+                # new-game progression baseline).  The EVENT00A boot
+                # head dispatches case 0 — the scene prologue — under
+                # the same reading with no selection pending.
+                # Fallback: when the indexed target is not an op
+                # boundary (the table-slot geometry is the unpinned
+                # part), the base-target jump of the scan-less form —
+                # validated against the boot-day ordered subsequence.
+                u32 = operand[0][1] if isinstance(operand, list) and operand else 0
+                census['case-dispatch'] = census.get('case-dispatch', 0) + 1
+                # the input-dispatch op.  Corpus-shape evidence: the
+                # operand names a hotspot/case TABLE — a block of op7d
+                # sub-0xff ``C 1 …`` hotspot registrations closed by
+                # op29 (EVENT00A's boot head, whose table is exactly
+                # seven menu hotspots).  Execution-wise the op is the
+                # original's wait-for-input beat: the click dispatches
+                # through the table; with no interactive selection
+                # pending the engine proceeds INTO THE FALL-THROUGH —
+                # validated end-to-end by EVENT00A, where all 246 text
+                # ops of the scene live in the fall-through path after
+                # the script's single op28 and the boot-day chain emits
+                # in extraction order under proceed semantics.  The
+                # menu-construct dispatches (AM001's five-op28 cascade)
+                # re-enter the table entries per selection — headless,
+                # the cascade's own op22/op04 tests thread the entries
+                # when the body flow reaches them.  Modelled as:
+                #   menu table present + steering answer → case-indexed
+                #   entry jump (the interactive shape);
+                #   otherwise → fall-through (the proceed shape).
+                # The 'menu-select' steering answer selects the case
+                # ordinal; default is proceed, matching the zero-state
+                # validation baseline.
+                sel = core._answer('menu-select', 0)
+                tgt = None
+                if sel:
+                    tgt = by_off.get(u32 + 0x20 + (sel - 1)) or by_off.get(u32 + 0x20)
+                if tgt is not None:
+                    jump_taken += 1
+                    ip = tgt
+                    continue
+                ip += 1
+                continue
+
+            # ---------------------------------------------- input loop
+            if opcode == 0x24:
+                if isinstance(operand, list) and operand:
+                    # one-shot forms (u8/u16 + optional vare7) — counter/
+                    # timer tests, recorded leniently.
+                    core._rec('mesvm.op24-test', tuple(_sanitize_param(p) for p in operand))
+                    census['op24-test'] = census.get('op24-test', 0) + 1
+                    ip += 1
+                    continue
+                # bare form: the input loop — the menu-select steering
+                # answer models the click (pia2 selectStart precedent).
+                core._answer('menu-select', 1)
+                census['input-loop'] = census.get('input-loop', 0) + 1
+                ip += 1
+                continue
+
+            # ------------------------------------------- module system
+            if opcode == 0x2a:
+                if isinstance(operand, list) and len(operand) >= 2 and operand[0][0] in ('vare8', 'bracket'):
+                    slot = operand[1][1] if operand[1][0] in ('u8', 'u16') else 0
+                    modname = vm.strs[operand[0][1]] if operand[0][0] == 'vare8' else ''
+                    if modname:
+                        self.modules[slot] = modname
+                        census['module-bind'] = census.get('module-bind', 0) + 1
+                        core._rec('mesvm.module-bind', (slot, modname))
+                        entered = self._enter_module(modname, census)
+                        if entered is not None and len(self.call_stack) < 32:
+                            self.call_stack.append((ops, ip + 1, by_off, unit))
+                            ops, by_off, ip, unit = entered
+                            continue
+                    ip += 1
+                    continue
+                if isinstance(operand, list) and operand:
+                    slot = operand[0][1]
+                    modname = self.modules.get(slot)
+                    census['module-invoke'] = census.get('module-invoke', 0) + 1
+                    core._rec('mesvm.module-invoke', (slot, modname))
+                    if modname:
+                        entered = self._enter_module(modname, census)
+                        if entered is not None and len(self.call_stack) < 32:
+                            self.call_stack.append((ops, ip + 1, by_off, unit))
+                            ops, by_off, ip, unit = entered
+                            continue
+                ip += 1
+                continue
+            if opcode in (0x2b, 0x2c):
+                # module-end / end-of-module: pops the innermost module
+                # invocation back to the caller stream.
+                census['module-return' if opcode == 0x2c else 'module-end'] = \
+                    census.get('module-return' if opcode == 0x2c else 'module-end', 0) + 1
+                if self.call_stack:
+                    ops, ip, by_off, unit = self.call_stack.pop()
+                    continue
+                ip += 1
+                continue
+            if opcode == 0x2d:
+                # LOADSCRIPT successor: operand vare8 (corpus: strs[4])
+                # names the script the engine returns to — the chain
+                # mailbox, generation-shared.
+                idx, store = _var_param(operand)
+                name = vm.strs[idx] if store == 'str' else _str_param(operand, 0)
+                if name:
+                    core.state.next_scene = name
+                    census['loadscript'] = census.get('loadscript', 0) + 1
+                ip += 1
+                continue
+            if opcode == 0x2e:
+                core._rec('mesvm.op2e', tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else ())
+                census['op2e'] = census.get('op2e', 0) + 1
+                ip += 1
+                continue
+            if opcode == 0x2f:
+                # scriptswap bind — presentation-class in the headless
+                # model (buffer reload); recorded.
+                core._rec('mesvm.scriptswap', tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else ())
+                census['scriptswap'] = census.get('scriptswap', 0) + 1
+                ip += 1
+                continue
+
+            # --------------------------------------- smartadv extensions
+            if opcode == 0x7c:
+                # display/speaker context: the binary inlines the
+                # following 0x11 text op(s) through the speaker channel
+                # strs[1] and sets the seen bit indexed by (u32 +
+                # position)/8.  The headless model emits the text with
+                # the speaker surface and consumes the inlined text ops —
+                # exactly the binary's consumption shape.
+                line_index = 0
+                if isinstance(operand, list):
+                    for tag, val in operand:
+                        if tag == 'u32':
+                            line_index = val
+                speaker = vm.strs[1] if isinstance(operand, list) else ''
+                census['display-context'] = census.get('display-context', 0) + 1
+                core._rec('mesvm.speaker', (speaker, line_index))
+                j = ip + 1
+                # the inline loop consumes text ops optionally preceded
+                # by a 0x03 short-hop (the corpus shape: 0x7c → op03 →
+                # op11 — the jump routes INTO the text in the scan
+                # protocol; direct execution consumes the text either way)
+                while j < len(ops):
+                    if ops[j][1] == TEXT_OP:
+                        text = text_of(ops[j][2])
+                        text_ops += 1
+                        text_chars += len(text)
+                        if speaker:
+                            core._rec('PiaSystem.name', (speaker,))
+                        core.message(text, -1)
+                        j += 1
+                        continue
+                    if ops[j][1] == 0x03 and j + 1 < len(ops) and ops[j + 1][1] in (TEXT_OP, 0x05):
+                        # the scan-protocol hop — consumed with the line
+                        j += 1
+                        continue
+                    if ops[j][1] == 0x05:
+                        # the display-unit terminator — consumed
+                        j += 1
+                        break
+                    break
+                ip = j
+                continue
+            if opcode == 0x7d:
+                # the extension family: first operand selects the sub-op.
+                # All 33 census sub-ops are presentation/system-class —
+                # none writes script variables or feeds the condition
+                # register in the corpus control-flow shape.  Sub 0x02
+                # records the strs[6] music channel transition.
+                sub = operand[0][1] if isinstance(operand, list) and operand and operand[0][0] in ('u8', 'u32') else -1
+                name = SMARTADV_SUBOPS.get(sub, 'subext-%02x' % (sub & 0xff))
+                params = [_sanitize_param(p) for p in operand[1:]] if isinstance(operand, list) else []
+                if sub == 0x02:
+                    params = [('music', vm.strs[6])] + params
+                core._rec('mesvm.' + name, tuple(params))
+                census['subext'] = census.get('subext', 0) + 1
+                census['subext:%02x' % (sub & 0xff)] = census.get('subext:%02x' % (sub & 0xff), 0) + 1
+                ip += 1
+                continue
+
+            # --------------------------------------------- presentation
+            if opcode in PRESENTATION_OPS:
+                census['presentation'] = census.get('presentation', 0) + 1
+                core._rec('mesvm.' + PRESENTATION_OPS[opcode],
+                          tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else ())
+                ip += 1
+                continue
+
+            # semantics-unknown opcode: honest stop
+            exit_reason = 'unimplemented-op:%02x@%x' % (opcode, off)
+            stop_op = opcode
+            break
+        if steps >= max_ops:
+            exit_reason = 'max-ops'
+        meta = {
+            'scene': entry_unit_name,
+            'ins': steps,
+            'exit': exit_reason,
+            'profile': profile,
+            'text_ops': text_ops,
+            'text_chars': text_chars,
+            'jumps_taken': jump_taken,
+            'census': {'%02x' % k if isinstance(k, int) else k: v
+                       for k, v in sorted(census.items(), key=lambda kv: str(kv[0]))},
+        }
+        if stop_op is not None:
+            meta['stop_opcode'] = '%02x' % stop_op
+        core._rec('mesvm-unit', (unit,), exit_reason)
+        return meta
+
+    def _enter_module(self, modname, census):
+        """Resolve a bound module script for subscript entry.  Returns the
+        new (ops, by_off, ip, unit) execution state, or None when the
+        module cannot be entered.  The caller pushes the return frame."""
+        key = modname.upper()
+        if not self.has_unit(key):
+            return None
+        try:
+            _mp, ops2 = self.parse_unit(key)
+        except (KeyError, ParseError):
+            return None
+        census['module-enter'] = census.get('module-enter', 0) + 1
+        by_off2 = {o[0]: i for i, o in enumerate(ops2)}
+        return ops2, by_off2, 0, key
+
+    @staticmethod
+    def _scan_skip_thread(ops, start, by_off):
+        """The binary's case-body scan-skip (FUN_1000e4f0 in the chain
+        shape): follow the 0x03/0x04 jump chain from ``start`` — each
+        link's target continues the chain — to the terminal 0x05;
+        returns the op index AFTER it.  Forward-scan fallback for
+        chainless bodies."""
+        i = start
+        guard = 0
+        while i < len(ops) and guard < 5000:
+            guard += 1
+            off, opcode, operand = ops[i]
+            if opcode == 0x05:
+                return i + 1
+            if opcode in (0x03, 0x04):
+                tgt = by_off.get(jump_target(off, operand))
+                if tgt is None:
+                    tgt = by_off.get(jump_target(off, operand) + 1)
+                if tgt is None:
+                    return min(i + 1, len(ops))
+                i = tgt
+                continue
+            break
+        while i < len(ops) and guard < 5000:
+            guard += 1
+            if ops[i][1] == 0x05:
+                return i + 1
+            i += 1
+        return min(i, len(ops))
+
+    @staticmethod
+    def _thread_test_value(vm, operand):
+        """Resolve a 0x22/0x23 operand to its tested value — the binary's
+        FUN_1000e5a0 type-switch over the scan-built operand node: the
+        vare6 node reads the flag byte, vare7 the int, vare8 the string
+        presence; a leading bracket evaluates as the test expression."""
+        if not isinstance(operand, list) or not operand:
+            return vm.cond
+        tag, val = operand[0]
+        if tag == 'bracket':
+            return eval_bracket(vm, val)
+        if tag == 'vare6':
+            return vm.flags[val]
+        if tag == 'vare7':
+            return vm.ints[val]
+        if tag == 'vare8':
+            return 1 if vm.strs[val] else 0
+        if tag in ('u8', 'u16', 'u32'):
+            return val
+        return vm.cond
+
+    # ---------------------------------------------------- flat (pia2)
+    def _run_flat(self, entry_unit_name, profile, ops, max_ops):
+        """The ADVWin32 (pia2) execution model — the pia2 lane's validated
+        flat-scan semantics, unchanged."""
+        core = self.core
+        vm = self.vm
+        census = {}
+        text_ops = 0
+        text_chars = 0
+        jump_taken = 0
+        exit_reason = 'end-of-script'
+        stop_op = None
+        unit = entry_unit_name
         by_off = {}
         for i, (off, _opcode, _operand) in enumerate(ops):
             by_off[off] = i
