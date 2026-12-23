@@ -125,6 +125,7 @@ class Executor:
                     break
         except ExitScene:
             self.exit_reason = 'ret'
+        self.final_eax = self.concrete(r['eax'])
         return {
             'scene': scene,
             'ins': self.ins,
@@ -817,12 +818,13 @@ class Executor:
             sub._shared_trace = self.core.trace
             meta = sub.run_scene(name)
             guard.discard(name)
-            # scene functions return 0 on normal completion, -1 when the
-            # player-side exit (hitret nonzero) propagates.  The executor
-            # models hitret answers through steering, so mirror the shape:
-            # oracle-faithful zero-state play returns 0.
-            self.core._rec('inline:' + name, (), 0)
-            return 0
+            # the subroutine's eax is real: scene epilogues set it explicitly
+            # (xor eax,eax normal completion / mov eax,1 chain-exit /
+            # or eax,-1 hitret-propagated abort).  Propagating it is what
+            # makes the caller's test/jle chain-exit logic faithful.
+            retv = getattr(sub, 'final_eax', 0)
+            self.core._rec('inline:' + name, (), retv)
+            return retv
 
         if kind == 'native-screen' or name in ('virtobj',):
             # object vtable call — native screen internals.  scripted zero.
