@@ -12,12 +12,10 @@ analysis (docs/pia-radish-generation-analysis section 2.5):
   encryption keyed per-entry-name.
 
 Decompression: method 1/3 LZSS implemented (the GARbro ring-buffer flavor,
-frame 0x1000, pos 0xfee, count = hi nibble + 3).  Method 2 arithmetic
-decompression is documented in GARbro but NOT yet transcribed here —
-entries compressed with it raise ArithmeticCodedPending; the CG archives
-of pia2 use it heavily, so it is required for the asset lane but NOT for
-the script lane (MES.MRG script members are LZSS or stored — verified in
-the probe extraction where all 401 scripts parsed).
+frame 0x1000, pos 0xfee, count = hi nibble + 3).  Method 2/3 arithmetic
+decompression transcribed from GARbro's MrgDecoder (ArcFormats/FC01/ArcMRG.cs,
+MIT) — see arith_unpack().  In the pia2 corpus method 2 is used only by MCA
+multi-frame images inside CG.MRG; scripts and MCG images are stored or LZSS.
 """
 from __future__ import annotations
 
@@ -30,8 +28,8 @@ class MrgError(Exception):
 
 
 class ArithmeticCodedPending(MrgError):
-    """Method-2 arithmetic-coded member: documented in GARbro, not yet
-    transcribed.  Asset-lane work, not script-lane."""
+    """Retained for backwards compatibility: method-2 arithmetic decoding is
+    now implemented in arith_unpack(); nothing raises this any more."""
 
 
 def _rotl8(v, n):
@@ -148,6 +146,78 @@ def lzss_unpack(data, outsize):
     return bytes(out)
 
 
+def arith_unpack(data, outsize=None):
+    """GARbro MrgDecoder arithmetic decompressor, transcribed to Python.
+
+    Layout: u32 XOR-masked output size, 256-byte cumulative frequency table,
+    4-byte XOR key at +0x104 (recovers outsize), then big-endian bitstream.
+    Method-2 output is raw; method 3 chains LZSS over this output.
+
+    When outsize is None the embedded size is used (raw stream start).
+    When outsize is given the caller may pass a slice already past the
+    4-byte size field (GARbro's ``MrgDecoder(data, index, size)`` shape);
+    this function expects the full stream including the size field.
+    """
+    if len(data) < 0x108:
+        raise MrgError('arith stream too short: %d' % len(data))
+    if outsize is None:
+        outsize = struct.unpack_from('<I', data, 0)[0] ^ struct.unpack_from('<I', data, 0x104)[0]
+    src = 4
+    # InitTable: cumulative frequencies over byte symbols.
+    word = []
+    byte_table = []
+    d = 0
+    for i in range(0x100):
+        c = data[src]
+        src += 1
+        word.append((d, c))
+        d += c
+        byte_table.extend([i] * c)
+    quant = d
+    if quant == 0 or quant > 0x10000:
+        raise MrgError('arith bad quant %d' % quant)
+    # GetMask
+    dd = (quant - 1) >> 8
+    mask = 0xFF
+    while dd > 0:
+        dd >>= 1
+        mask = (mask << 1) | 1
+    scale = 0x10000 // quant
+    a = struct.unpack_from('>I', data, src)[0]
+    src += 4
+    b = 0
+    c = 0xFFFFFFFF
+    out = bytearray()
+    n = len(data)
+    while len(out) < outsize:
+        c = ((c >> 8) * scale) >> 8
+        if c == 0:
+            raise MrgError('arith range collapsed')
+        v = (a - b) // c
+        if v >= len(byte_table):
+            raise MrgError('arith decode desync: v %d >= table %d' % (v, len(byte_table)))
+        sym = byte_table[v]
+        out.append(sym)
+        lo, hi = word[sym]
+        b = (b + lo * c) & 0xFFFFFFFF
+        c = (c * hi) & 0xFFFFFFFF
+        while (((c + b) & 0xFFFFFFFF) ^ b) & 0xFF000000 == 0:
+            if src >= n:
+                return bytes(out)
+            a = ((a << 8) & 0xFFFFFFFF) | data[src]
+            b = (b << 8) & 0xFFFFFFFF
+            c = (c << 8) & 0xFFFFFFFF
+            src += 1
+        while c <= mask:
+            if src >= n:
+                return bytes(out)
+            c = ((~b & mask) << 8) & 0xFFFFFFFF
+            a = ((a << 8) & 0xFFFFFFFF) | data[src]
+            b = (b << 8) & 0xFFFFFFFF
+            src += 1
+    return bytes(out)
+
+
 class Entry:
     def __init__(self):
         self.name = ''
@@ -223,10 +293,20 @@ def extract_member(blob, e):
     if e.method == 0 and e.key:
         # v2 method-0 entries are encrypted with the name-keyed table
         return decrypt_index_v2(data, e.key, e.arckey)
-    if e.method in (1, 3):
-        if e.method == 3 and len(data) >= 0x108:
-            raise ArithmeticCodedPending(e.name)
+    if e.method == 1:
         return lzss_unpack(data, e.unpacked)
+    if e.method in (2, 3):
+        if len(data) < 0x108:
+            # too short for the arithmetic preamble: GARbro passes through,
+            # method-3-short is additionally LZSS'd per the v1 OpenEntry
+            return lzss_unpack(data, e.unpacked) if e.method == 3 else data
+        mid = arith_unpack(data)
+        # method 2 chains LZSS over the arithmetic-decoded intermediate
+        # (encoder: LZSS first, arithmetic second); method 3 is arithmetic
+        # alone.  The index UnpackedSize is the FINAL size for method 2.
+        if e.method == 2:
+            return lzss_unpack(mid, e.unpacked)
+        return mid
     return data
 
 
