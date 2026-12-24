@@ -39,6 +39,7 @@ from ..backend import ExecutionBackend
 from ..enginecore import EngineCore
 from ..mesparse import ParseError, parse_script, text_of, jump_target
 from ..mesexec import eval_bracket
+from ..pack import mes_line_key, mes_choice_key
 
 # opcode census tags for structural reporting
 JUMP_OPS = (0x03, 0x04)
@@ -167,13 +168,19 @@ class MesVmBackend(ExecutionBackend):
     generation = 'Pia Carrot 1/2 (SmartAdv/ADVWin32 generations): bytecode VM'
 
     def __init__(self, script_archive=None, core: EngineCore | None = None,
-                 profile=None):
+                 profile=None, pack=None):
         """``script_archive`` is an :class:`piaradish.mrg.MrgArchive` — or
         None for a parser-only backend (unit tests feed script bytes
-        directly through :meth:`parse_unit`)."""
+        directly through :meth:`parse_unit`).  ``pack`` is a loaded
+        :class:`piaradish.pack.TranslationPack` — the runtime side of the
+        translation-pack lane: display-line emissions are tagged with
+        their emission keys and choice captions are substituted in the
+        string store at caption-write time.  The pack never decides the
+        presentation; it supplies text."""
         super().__init__(core or EngineCore())
         self.archive = script_archive
         self.profile = profile
+        self.pack = pack
         self.vm = VmState()
         self._ops_cache = {}
         # module bindings: id -> script name (the 0x2a str-form bindings)
@@ -215,6 +222,40 @@ class MesVmBackend(ExecutionBackend):
             return []
         return sorted(n for n in self.archive.names()
                       if n.upper().endswith(('.MES', '.MEC')))
+
+    # --------------------------------------------------- display emission
+    def _emit_display_line(self, core, dl, census):
+        """Emit one assembled display line through the core surface.
+
+        The line merge mirrors the translation extraction lane exactly:
+        fragments join with ``{name}`` tokens at the 0x38 insertion gaps.
+        The emission carries the pack key of the line-START text op; with
+        a pack loaded the override replaces the whole line (so Japanese
+        continuation fragments never display).  Speaker-label lines
+        (【name】 plates) keep the extraction lane's label semantics: they
+        are their own emission, no content merge.  Returns nothing — the
+        accumulation state resets in place.
+        """
+        texts = dl['texts']
+        gaps = dl['gap_insert']
+        pieces = []
+        for idx, t in enumerate(texts):
+            if idx > 0 and gaps[idx]:
+                pieces.append('{name}')
+            pieces.append(t)
+        merged = ''.join(pieces)
+        key = mes_line_key(dl['unit'], dl['start_off'])
+        text = merged
+        if self.pack is not None:
+            override = self.pack.line_override(key)
+            if override is not None:
+                text = override
+        core.message(text, -1, key=key)
+        census['display-line'] = census.get('display-line', 0) + 1
+        dl['texts'] = []
+        dl['gap_insert'] = []
+        dl['pending_insert'] = False
+        dl['start_off'] = None
 
     # ------------------------------------------------------------ execution
     def run_unit(self, unit, max_ops=200000):
@@ -305,16 +346,45 @@ class MesVmBackend(ExecutionBackend):
 
             # ------------------------------------------------ structural
             if opcode == TEXT_OP:
-                text = text_of(operand)
+                # stray text outside a 0x7c display unit: merge the run of
+                # consecutive text ops into one display line keyed at its
+                # first op — the extraction lane's row shape exactly (row
+                # texts concatenate the consecutive op texts).
+                frag_texts = [text_of(operand)]
+                frag_start = off
                 text_ops += 1
-                text_chars += len(text)
-                core.message(text, -1)
-                ip += 1
+                text_chars += len(frag_texts[0])
+                k = ip + 1
+                while k < len(ops) and ops[k][1] == TEXT_OP:
+                    t2 = text_of(ops[k][2])
+                    frag_texts.append(t2)
+                    text_ops += 1
+                    text_chars += len(t2)
+                    k += 1
+                merged = ''.join(frag_texts)
+                tkey = mes_line_key(unit, frag_start)
+                text = merged
+                if self.pack is not None:
+                    override = self.pack.line_override(tkey)
+                    if override is not None:
+                        text = override
+                core.message(text, -1, key=tkey)
+                ip = k
                 continue
             if opcode == 0x02:
                 exit_reason = 'end-op'
                 break
             if opcode in BRACKET_OPS:
+                if opcode == 0x13 and self.pack is not None:
+                    # pia1 menu captions are vare8 string writes in nonzero
+                    # slots (slot 0 is the speaker channel) — the pack keys
+                    # the bracket op exactly like the advwin32 path.
+                    ckey = mes_choice_key(unit, off)
+                    override = self.pack.choice_override(ckey)
+                    if override is not None and isinstance(operand, list):
+                        _slot, english = override
+                        operand = [(tag, english) if tag == 'str' else (tag, val)
+                                   for tag, val in operand]
                 result = eval_bracket(vm, operand)
                 if opcode == 0x14:
                     # conditional expression (FUN_10044af0 skip-on-zero in
@@ -547,15 +617,22 @@ class MesVmBackend(ExecutionBackend):
                 # the inline loop consumes text ops optionally preceded
                 # by a 0x03 short-hop (the corpus shape: 0x7c → op03 →
                 # op11 — the jump routes INTO the text in the scan
-                # protocol; direct execution consumes the text either way)
+                # protocol; direct execution consumes the text either way).
+                # Display-line assembly mirrors the extraction lane: the
+                # run of consecutive 0x11 ops inside the unit merges into
+                # ONE display line keyed at its first op — exactly the
+                # shape the translation rows carry (row texts concatenate
+                # the op texts; 3,195 corpus rows are multi-op).
+                frag_texts = []
+                frag_start = None
                 while j < len(ops):
                     if ops[j][1] == TEXT_OP:
                         text = text_of(ops[j][2])
                         text_ops += 1
                         text_chars += len(text)
-                        if speaker:
-                            core._rec('PiaSystem.name', (speaker,))
-                        core.message(text, -1)
+                        if frag_start is None:
+                            frag_start = ops[j][0]
+                        frag_texts.append(text)
                         j += 1
                         continue
                     if ops[j][1] == 0x03 and j + 1 < len(ops) and ops[j + 1][1] in (TEXT_OP, 0x05):
@@ -567,6 +644,20 @@ class MesVmBackend(ExecutionBackend):
                         j += 1
                         break
                     break
+                if frag_texts:
+                    if speaker:
+                        core._rec('PiaSystem.name', (speaker,))
+                    merged = ''.join(frag_texts)
+                    # emission key: the extraction lane keys the row at
+                    # the line's FIRST 0x11 op offset; pack substitution
+                    # replaces the whole merged line.
+                    tkey = mes_line_key(unit, frag_start)
+                    text = merged
+                    if self.pack is not None:
+                        override = self.pack.line_override(tkey)
+                        if override is not None:
+                            text = override
+                    core.message(text, -1, key=tkey)
                 ip = j
                 continue
             if opcode == 0x7d:
@@ -716,6 +807,18 @@ class MesVmBackend(ExecutionBackend):
             by_off[off] = i
         ip = 0
         steps = 0
+        # display-line assembly mirroring the translation extraction lane:
+        # a line is a run of text ops joined by 0x38 name-inserts, broken
+        # by any other opcode; speaker labels are self-contained units.
+        # The pack keys the WHOLE line's substitution at the line-start
+        # op and suppresses the continuation fragments, so translation
+        # production (whose rows are whole lines) drives display lines
+        # exactly.  Assembly is resumable across module invocations:
+        # modules emitting text inside a caller's line is a shape the
+        # corpus does not produce, but a module-end return mid-line must
+        # not strand the state.
+        dl = {'texts': [], 'gap_insert': [], 'pending_insert': False,
+              'start_off': None, 'unit': unit}
         while 0 <= ip < len(ops) and steps < max_ops:
             steps += 1
             off, opcode, operand = ops[ip]
@@ -724,9 +827,35 @@ class MesVmBackend(ExecutionBackend):
             # ------------------------------------------------ structural
             if opcode == TEXT_OP:
                 text = text_of(operand)
+                if not dl['texts']:
+                    dl['start_off'] = off
+                    dl['unit'] = unit
+                dl['texts'].append(text)
+                dl['gap_insert'].append(dl['pending_insert'])
+                dl['pending_insert'] = False
+                ip += 1
+                continue
+            if opcode == 0x38 and dl['texts']:
+                # protagonist-name insertion: joins the surrounding text
+                # fragments of one display line (the extraction lane's
+                # merge shape) and writes the player name into the operand
+                # string variable when one is referenced.
+                dl['pending_insert'] = True
+                idx, store = _var_param(operand)
+                if store == 'str':
+                    if not vm.strs[idx]:
+                        vm.strs[idx] = '{name}'
+                ip += 1
+                continue
+            if dl['texts']:
                 text_ops += 1
-                text_chars += len(text)
-                core.message(text, -1)
+                text_chars += sum(len(t) for t in dl['texts'])
+                self._emit_display_line(core, dl, census)
+            if opcode == 0x38:
+                idx, store = _var_param(operand)
+                if store == 'str':
+                    if not vm.strs[idx]:
+                        vm.strs[idx] = '{name}'
                 ip += 1
                 continue
             if opcode == 0x02:
@@ -747,6 +876,21 @@ class MesVmBackend(ExecutionBackend):
                 exit_reason = 'end-op'
                 break
             if opcode in BRACKET_OPS:
+                if opcode == 0x13 and self.pack is not None:
+                    # choice-caption substitution: the extraction lane keys
+                    # captions at the 0x13 bracket op writing a vare8 string
+                    # variable.  The pack rewrites the string in-place before
+                    # evaluation, so the variable store carries English and
+                    # the menu display path picks it up through the
+                    # unmodified game logic.  Source semantics are
+                    # unchanged: the assignment writes whatever the string
+                    # operand decodes to.
+                    key = mes_choice_key(unit, off)
+                    override = self.pack.choice_override(key)
+                    if override is not None and isinstance(operand, list):
+                        _slot, english = override
+                        operand = [(tag, english) if tag == 'str' else (tag, val)
+                                   for tag, val in operand]
                 result = eval_bracket(vm, operand)
                 vm.cond = result
                 if opcode == 0x13:
@@ -987,18 +1131,6 @@ class MesVmBackend(ExecutionBackend):
                 ip += 1
                 continue
 
-            # ----------------------------------------- name interpolation
-            if opcode == 0x38:
-                # protagonist-name insertion: the translation extraction
-                # lane documented this as the runtime name interpolation —
-                # writes the player name into the operand string variable.
-                idx, store = _var_param(operand)
-                if store == 'str':
-                    if not vm.strs[idx]:
-                        vm.strs[idx] = '{name}'
-                ip += 1
-                continue
-
             # --------------------------------------------- presentation
             if opcode in PRESENTATION_OPS:
                 census['presentation'] = census.get('presentation', 0) + 1
@@ -1038,6 +1170,12 @@ class MesVmBackend(ExecutionBackend):
             exit_reason = 'unimplemented-op:%02x@%x' % (opcode, off)
             stop_op = opcode
             break
+        if dl['texts']:
+            # the unit ended (or stopped) with an unterminated display
+            # line — emit it faithfully rather than dropping the text
+            text_ops += 1
+            text_chars += sum(len(t) for t in dl['texts'])
+            self._emit_display_line(core, dl, census)
         if steps >= max_ops:
             exit_reason = 'max-ops'
         meta = {

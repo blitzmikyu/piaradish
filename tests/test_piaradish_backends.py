@@ -283,13 +283,19 @@ class MesVmBackendTests(unittest.TestCase):
         return MesVmBackend(MemArchive(scripts), EngineCore())
 
     def test_text_walk_emits_core_messages(self):
+        # the translation-pack lane's display-line assembly: consecutive
+        # text ops merge into ONE display line (the extraction lane's row
+        # shape) — no 0x38 gap-insert means plain concatenation, and the
+        # emission is keyed at the line-start op.  The per-op fanout the
+        # v1 backend emitted was the pre-pack shape.
         script = build_mes(op_text('行一'.encode('cp932')) + op_text('行二'.encode('cp932')) + b'\x02')
         be = self._backend_with({'T.MES': script})
         meta = be.run_unit('T.MES')
-        self.assertEqual(meta['text_ops'], 2)
+        self.assertEqual(meta['text_ops'], 1)
         msgs = [t for t in be.core.trace if t['name'] == 'PiaSystem.message']
-        self.assertEqual(len(msgs), 2)
-        self.assertEqual(msgs[0]['args'][0], '行一')
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]['args'][0], '行一行二')
+        self.assertEqual(msgs[0]['ret']['key'], 'mes:t.mes:off20-t')
 
     def test_unconditional_jump_followed(self):
         # layout: jmp -> skips a text op, lands on the second.
@@ -316,12 +322,16 @@ class MesVmBackendTests(unittest.TestCase):
         land = op_text('着地'.encode('cp932'))
         target = (0x20 + 6 + len(skip)) - (0x20 + 1)
         script = build_mes(op_jmp(target) + skip + land + b'\x02')
-        # cond clear: 0x03 not taken — falls through into the skip text
+        # cond clear: 0x03 not taken — falls through into the skip text.
+        # both text ops land in one merged display line (the pack lane's
+        # assembly): one emission, concatenated content.
         be = self._backend_with({'T.MES': script})
         be.vm.cond = 0
         meta = be.run_unit('T.MES')
         self.assertEqual(meta['jumps_taken'], 0)
-        self.assertEqual(meta['text_ops'], 2)
+        self.assertEqual(meta['text_ops'], 1)
+        merged = [t['args'][0] for t in be.core.trace if t['name'] == 'PiaSystem.message']
+        self.assertEqual(merged, ['スキップ着地'])
 
     def test_unknown_opcode_honest_stop(self):
         # 0x61 never appears in the corpus and has no recovered semantics

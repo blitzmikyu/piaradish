@@ -1204,6 +1204,179 @@ def ingest_game(game: str, workspace: Path, batch_path: Path,
     }
 
 
+# ---------------------------------------------------------------------------
+# pack — assemble a piaradish-pack-v1 overlay from merged-en.jsonl
+# ---------------------------------------------------------------------------
+#
+# The pack build closes the production loop: extraction rows (byte-offset
+# keyed) map onto the runtime emission-key algebra documented in
+# piaradish/pack.py.  The critical mechanical step is the FRAGMENT
+# lattice: the extraction merges multi-op display lines at their first
+# op's byte offset, so the pack substitutes the whole English line at the
+# line-start key and carries empty-string suppressions at every
+# continuation op's key — without the suppressions, untranslated Japanese
+# tail fragments would display after the substituted line-start override.
+# The lattice is rebuilt from the parsed scripts at pack time (never
+# trusted from translation metadata), so it is extraction-exact by
+# construction.
+
+def _op11_offsets(ops):
+    """Byte offsets of all 0x11 text ops in a parsed script."""
+    return [off for off, opcode, _operand in ops if opcode == 0x11]
+
+
+def build_pack(game: str, game_dir: Path, workspace: Path, out_path: Path,
+               version: str, merged_override: Path = None,
+               player_name_token: bool = True) -> dict:
+    """Assemble the translation overlay pack for one game.
+
+    Input: ``merged-en.jsonl`` in the workspace (or merged_override),
+    carrying every source row with machine/target text.  The pack keys
+    use the target text (professional/machine merged table semantics:
+    ``target`` wins, ``machine`` fallback — the same reading the house
+    csv export uses)."""
+    from piaradish.pack import (TranslationPack, mes_line_key, mes_choice_key,
+                                hash_file, PACK_FORMAT)
+    ws = workspace / game
+    merged_path = merged_override or (ws / 'merged-en.jsonl')
+    rows = read_jsonl(merged_path)
+    if not rows:
+        raise ValueError('no merged rows at %s — ingest production first' % merged_path)
+
+    # re-parse the scripts for the fragment lattice — extraction-exact by
+    # construction, and validates the row keys against the live archive.
+    spec = GAMES[game]
+    arc = MrgArchive(str(game_dir / spec['archive']))
+    names = sorted(n for n in arc.names() if n.upper().endswith(('.MES', '.MEC')))
+    script_offsets = {}
+    for name in names:
+        data = arc.read(name)
+        _profile, ops = parse_script(data)
+        script_offsets[name.lower()] = set(_op11_offsets(ops))
+
+    pack = TranslationPack({
+        'format': PACK_FORMAT,
+        'game': game,
+        'version': version,
+        'built': utc_now(),
+        'source_sha256': hash_file(merged_path),
+        'player_name_token': '{name}' if player_name_token and game == 'pia2' else None,
+        'pua_policy': 'keep',
+    })
+
+    stats = {'rows': len(rows), 'translated': 0, 'line_entries': 0,
+             'frag_entries': 0, 'choice_entries': 0, 'untranslated_rows': 0,
+             'key_mismatches': []}
+    for row in rows:
+        english = row.get('target') or row.get('machine') or ''
+        script_l = row['script'].lower()
+        off = int(row['byte_offset'], 16)
+        if row['kind'] == 'choice':
+            key = mes_choice_key(script_l, off)
+            if not english:
+                stats['untranslated_rows'] += 1
+                continue
+            pack.choices[key] = (int(row.get('menu_slot', 0)), english)
+            pack.choice_ids[key] = row['id']
+            stats['choice_entries'] += 1
+            stats['translated'] += 1
+            continue
+        # display line
+        key = mes_line_key(script_l, off)
+        if not english:
+            stats['untranslated_rows'] += 1
+            continue
+        pack.lines[key] = english
+        pack.line_ids[key] = row['id']
+        stats['line_entries'] += 1
+        stats['translated'] += 1
+        # fragment suppression: multi-op lines key at the start op; the
+        # runtime assembles continuations into the line before emission,
+        # so no per-op suppressions are strictly required — but for the
+        # SMARTADV generation and for defensive coverage of any execution
+        # path that emits per-op (the 0x7c inline path), suppress every
+        # OTHER 0x11 offset the row spans.  The extraction lane records
+        # multi-op rows with a 'parts' count; reconstruct continuation
+        # offsets from the script's op stream in order.
+        if row.get('parts', 1) > 1 and script_l in script_offsets:
+            offsets = sorted(script_offsets[script_l])
+            try:
+                start = offsets.index(off)
+            except ValueError:
+                stats['key_mismatches'].append(row['id'])
+                continue
+            for cont in offsets[start + 1:start + row['parts']]:
+                ck = mes_line_key(script_l, cont)
+                if ck not in pack.lines:
+                    pack.lines[ck] = ''
+                    stats['frag_entries'] += 1
+
+    pack.manifest.update({
+        'source_rows': stats['rows'],
+        'translated_rows': stats['translated'],
+        'line_entries': stats['line_entries'],
+        'frag_entries': stats['frag_entries'],
+        'choice_entries': stats['choice_entries'],
+    })
+    pack.save(out_path)
+    stats['pack'] = str(out_path)
+    stats['pack_sha256'] = hash_file(out_path)
+    return stats
+
+
+def validate_pack(game: str, game_dir: Path, workspace: Path, pack_path: Path) -> dict:
+    """Structural validation of a built pack against the workspace corpus.
+
+    Checks: manifest shape, every line/choice key maps to a real source
+    row id of the corpus, no translated row of merged-en.jsonl is missing
+    from the pack, no pack entry is empty-unless-frag."""
+    from piaradish.pack import TranslationPack
+    problems = []
+    pack = TranslationPack.load(pack_path)
+    if pack.manifest.get('format') != 'piaradish-pack-v1':
+        problems.append('bad or missing format tag')
+    if pack.manifest.get('game') != game:
+        problems.append('game mismatch %r' % pack.manifest.get('game'))
+    ws = workspace / game
+    rows = read_jsonl(ws / 'merged-en.jsonl') if (ws / 'merged-en.jsonl').exists() \
+        else read_jsonl(ws / 'source-ja.jsonl')
+    by_id = {r['id']: r for r in rows}
+    covered = set()
+    for key, row_id in pack.line_ids.items():
+        src = by_id.get(row_id)
+        if src is None:
+            problems.append('line key %s: unknown row id %s' % (key, row_id))
+            continue
+        expected_off = int(src['byte_offset'], 16)
+        if 'off%x-t' % expected_off not in key:
+            problems.append('line key %s: offset mismatch with row %s' % (key, row_id))
+        covered.add(row_id)
+    for key, row_id in pack.choice_ids.items():
+        src = by_id.get(row_id)
+        if src is None:
+            problems.append('choice key %s: unknown row id' % key)
+            continue
+        covered.add(row_id)
+    missing = []
+    for row in rows:
+        english = row.get('target') or row.get('machine') or ''
+        if english and row['id'] not in covered:
+            missing.append(row['id'])
+    if missing:
+        problems.append('%d translated rows missing from the pack' % len(missing))
+    bad_lines = [k for k, v in pack.lines.items() if not v and k in pack.line_ids]
+    if bad_lines:
+        problems.append('%d non-frag line entries are empty' % len(bad_lines))
+    return {
+        'game': game,
+        'pack': str(pack_path),
+        'line_entries': len(pack.lines),
+        'choice_entries': len(pack.choices),
+        'problems': problems,
+        'ok': not problems,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -1235,7 +1408,60 @@ def main(argv=None):
     p_ingest.add_argument('--no-autofill', action='store_true',
                           help='do not propagate exact-source donor translations to duplicate rows')
 
+    p_pack = sub.add_parser('pack', help='assemble the runtime translation overlay pack')
+    p_pack.add_argument('game', choices=sorted(GAMES))
+    p_pack.add_argument('--version', required=True, help='pack version string (e.g. 0.1.0)')
+    p_pack.add_argument('--out', type=Path, default=None,
+                        help='output .piapack path (default: workspace/<game>/<game>-VERSION.piapack)')
+    p_pack.add_argument('--merged', type=Path, default=None,
+                        help='merged-en.jsonl override (default: workspace table)')
+    p_pack.add_argument('--game-sources', default='/mnt/d/Devin/game-sources/extracted',
+                        help='extracted game trees root')
+    p_pack.add_argument('--workspace', default='/mnt/d/Devin/game-sources/translation-workspaces/piaradish',
+                        help='translation workspace root')
+
+    p_packval = sub.add_parser('pack-validate', help='validate a built pack against the corpus')
+    p_packval.add_argument('game', choices=sorted(GAMES))
+    p_packval.add_argument('pack', type=Path)
+    p_packval.add_argument('--game-sources', default='/mnt/d/Devin/game-sources/extracted',
+                           help='extracted game trees root')
+    p_packval.add_argument('--workspace', default='/mnt/d/Devin/game-sources/translation-workspaces/piaradish',
+                           help='translation workspace root')
+
     args = parser.parse_args(argv)
+
+    if args.command in ('pack', 'pack-validate'):
+        workspace = Path(args.workspace)
+        game_dir = Path(args.game_sources) / GAMES[args.game]['tree']
+        if args.command == 'pack':
+            out = args.out
+            if out is None:
+                out = workspace / args.game / ('%s-%s.piapack' % (args.game, args.version))
+            try:
+                stats = build_pack(args.game, game_dir, workspace, out, args.version,
+                                   merged_override=args.merged)
+            except (OSError, ValueError) as exc:
+                print('pack build failed: %s' % exc, file=sys.stderr)
+                return 1
+            print('%s: pack %s — %d/%d rows translated, %d line entries (+%d frag suppressions), '
+                  '%d choice entries, sha256 %s'
+                  % (args.game, stats['pack'], stats['translated'], stats['rows'],
+                     stats['line_entries'], stats['frag_entries'], stats['choice_entries'],
+                     stats['pack_sha256'][:16]))
+            if stats['untranslated_rows']:
+                print('  note: %d rows untranslated (pass through at runtime)'
+                      % stats['untranslated_rows'])
+            if stats['key_mismatches']:
+                print('  warning: %d row keys did not match the script op lattice'
+                      % len(stats['key_mismatches']))
+            return 0
+        result = validate_pack(args.game, game_dir, workspace, args.pack)
+        state = 'OK' if result['ok'] else 'PROBLEMS'
+        print('%s: pack-validate %s — %d line entries, %d choice entries'
+              % (args.game, state, result['line_entries'], result['choice_entries']))
+        for problem in result['problems']:
+            print('  -', problem)
+        return 0 if result['ok'] else 1
 
     if args.command == 'ingest':
         workspace = Path(args.workspace)

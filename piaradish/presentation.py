@@ -91,23 +91,55 @@ class TextResolver:
     """The translation-pack seam (feature-parity directive item 1).
 
     Every string the presentation layer shows is resolved through here.
-    Keys are the phase-1 stable row ids ('pia3:sc_sayaka01:h5001-l0:...').
-    A pack is a plain mapping key -> substitution text; the resolver chain
-    is: pack override -> original.  No backend logic ever touches this -
-    the presentation layer owns text resolution entirely.
+    Keys are emission locators the runtime computes at emission time
+    (``mes:<script>:off<hex>-t`` display lines, ``pia3:<scene>:p<hex>``
+    message calls — see piaradish.pack for the pack format); a pack is a
+    plain mapping key -> substitution text; the resolver chain is:
+    pack override -> original.  No backend logic ever touches the
+    presentation decision - the backend tags the emission with its key,
+    the presentation layer owns resolution entirely.
+
+    Rendering policy, per the pia1/pia2 translator briefs:
+
+    * ``{name}`` is the runtime protagonist-name interpolation token
+      (pia2).  The resolver substitutes the configured player name at
+      display time — pack text keeps the token verbatim.
+    * PUA glyphs (U+E000-U+F8FF) are game-font ornaments.  Default policy
+      keeps them verbatim (the bundled-font rendering decision); a pack
+      may declare a ``pua_map`` substituting ASCII-equivalents.
     """
 
-    def __init__(self, overrides=None):
+    def __init__(self, overrides=None, player_name='Player', pua_map=None):
         self.overrides = dict(overrides or {})
+        self.player_name = player_name
+        self.pua_map = dict(pua_map or {})
 
     def install_pack(self, rows):
-        """rows: mapping of stable-id -> display text."""
+        """rows: mapping of emission-key -> display text."""
         self.overrides.update(rows)
 
     def resolve(self, key, original):
         if key is not None and key in self.overrides:
             return self.overrides[key]
         return original
+
+    def render_text(self, text):
+        """Apply the pack rendering policy to substituted display text:
+        {name} interpolation and the PUA glyph policy.  Applied AFTER
+        resolution so both original and substituted text get the same
+        treatment ({name} can legally appear in an untranslated row when
+        the pack is partial)."""
+        if '{name}' in text:
+            text = text.replace('{name}', self.player_name)
+        if self.pua_map:
+            for glyph, repl in self.pua_map.items():
+                if glyph in text:
+                    text = text.replace(glyph, repl)
+        return text
+
+    def present(self, key, original):
+        """The full display pipeline: resolve then render."""
+        return self.render_text(self.resolve(key, original))
 
     # player-name substitution: the script uses fullwidth markers
     def substitute_names(self, text, family, given):

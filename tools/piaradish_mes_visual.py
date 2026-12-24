@@ -38,13 +38,23 @@ from piaradish.mesvisual import (MesCompositor, Pia1VisualInterpreter,  # noqa: 
 from piaradish.render import TextWindow  # noqa: E402
 
 
-def run_capture(game_root, outdir, start=None, max_scenes=4, max_captures=24):
+def run_capture(game_root, outdir, start=None, max_scenes=4, max_captures=24,
+                pack_path=None, player_name='Player'):
     root = Path(game_root)
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
 
+    # the translation-pack seam: a loaded pack rides the backend (display
+    # line emission keys + choice substitution) and the text pipeline
+    # below (resolver render policy).  None = the untranslated baseline.
+    pack = None
+    if pack_path:
+        from piaradish.pack import TranslationPack
+        pack = TranslationPack.load(pack_path)
     backend = open_backend(str(root))
+    if pack is not None:
+        backend.pack = pack
     profile = backend.profile or ('smartadv' if (root / 'dat' / 'p1_scmes.mrg').exists() else 'advwin32')
     resolver = MrgAssetResolver.for_game(str(root), 'smartadv' if profile == 'smartadv' else 'advwin32')
     comp = MesCompositor(resolver, key_mode='index0' if profile == 'smartadv' else 'green')
@@ -115,6 +125,19 @@ def run_capture(game_root, outdir, start=None, max_scenes=4, max_captures=24):
                          'sha256': digest})
         cap_index += 1
 
+    # the text-resolution pipeline: pack substitution already happened at
+    # emission time inside the backend (the emission IS the pack text when
+    # keyed) — the resolver here applies the DISPLAY policy ({name}
+    # interpolation, PUA glyph rendering).  The resolver is the
+    # presentation-owned seam; the harness never peeks at backend internals.
+    resolver = None
+    if pack is not None:
+        resolver = pack.resolver(player_name=player_name)
+    textlog = []
+
+    def display_text(text):
+        return resolver.render_text(text) if resolver is not None else text
+
     trace_cursor = 0
     current_unit = start_unit
     units_run = 0
@@ -132,11 +155,16 @@ def run_capture(game_root, outdir, start=None, max_scenes=4, max_captures=24):
             n = rec['name']
             if n == 'PiaSystem.name':
                 if rec['args'] and isinstance(rec['args'][0], str):
-                    speaker = rec['args'][0]
+                    speaker = display_text(rec['args'][0])
                 continue
             if n == 'PiaSystem.message':
                 if rec['args'] and isinstance(rec['args'][0], str):
-                    lines.append(rec['args'][0])
+                    shown = display_text(rec['args'][0])
+                    lines.append(shown)
+                    textlog.append({'key': (rec.get('ret') or {}).get('key'),
+                                    'text': shown,
+                                    'substituted': bool(pack is not None and
+                                                        (rec.get('ret') or {}).get('key') in (pack.lines if pack else {}))})
                     if len(lines) > 3:
                         lines = lines[-3:]
                 continue
@@ -164,11 +192,15 @@ def run_capture(game_root, outdir, start=None, max_scenes=4, max_captures=24):
         'game_root': str(root),
         'profile': profile,
         'start': start_unit,
+        'pack': str(pack_path) if pack_path else None,
+        'player_name': player_name,
         'chain': chain,
         'visual_events': visual_events,
         'captures': captures,
         'capture_count': len(captures),
         'transitions': interp.transition_log[:20],
+        'text_log': textlog,
+        'substituted_lines': sum(1 for t in textlog if t['substituted']),
         'elapsed_sec': round(time.time() - t0, 2),
     }
     with open(out / 'mes-visual-report.json', 'w', encoding='utf-8') as f:
@@ -246,13 +278,18 @@ def main():
     p.add_argument('--start', default=None)
     p.add_argument('--max-scenes', type=int, default=4)
     p.add_argument('--captures', type=int, default=24)
+    p.add_argument('--pack', default=None,
+                   help='translation overlay pack (.piapack) — substituted text renders in captures')
+    p.add_argument('--player-name', default='Yuusuke',
+                   help='protagonist display name for {name} interpolation')
     p = sub.add_parser('protocol-proof')
     p.add_argument('game_root')
     p.add_argument('outdir')
     args = ap.parse_args()
     if args.cmd == 'capture':
         run_capture(args.game_root, args.outdir, start=args.start,
-                    max_scenes=args.max_scenes, max_captures=args.captures)
+                    max_scenes=args.max_scenes, max_captures=args.captures,
+                    pack_path=args.pack, player_name=args.player_name)
         return 0
     if args.cmd == 'protocol-proof':
         run_protocol_proof(args.game_root, args.outdir)

@@ -124,7 +124,40 @@ class Presenter:
         self.textwin = TextWindow()
 
     # ---------------------------------------------------------- event feed
-    def feed(self, name, args):
+    def _message_text(self, text, ret=None):
+        """The translation-pack seam at the presentation boundary.  The
+        trace record's ret-context carries the emission key the backend
+        tagged (``{'key': 'mes:…'}``); the resolver substitutes the pack
+        text and applies the rendering policy ({name}, PUA glyphs).  The
+        backend never decides this — it only tags and supplies."""
+        tr = self.text_resolver
+        if tr is None:
+            return text
+        key = None
+        if isinstance(ret, dict):
+            key = ret.get('key')
+        pack = getattr(tr, 'pack', None)
+        if key is None and pack is not None:
+            # unmatched emission: resolve() falls through to the original
+            # anyway; render_text applies the display policy either way
+            return tr.render_text(text)
+        return tr.present(key, text)
+
+    def _speaker_text(self, speaker):
+        """Name-plate substitution: {name} renders the configured player
+        name; a pack speaker table may substitute display names (keyed by
+        the raw speaker string the backend emitted)."""
+        tr = self.text_resolver
+        if tr is None:
+            return speaker
+        pack = getattr(tr, 'pack', None)
+        if pack is not None:
+            sub = pack.speaker_name(speaker)
+            if sub is not None:
+                speaker = sub
+        return tr.render_text(speaker)
+
+    def feed(self, name, args, ret=None):
         base = name.split('.')[-1]
         a = args
         if base == 'Background' and a and isinstance(a[0], str):
@@ -159,12 +192,12 @@ class Presenter:
                                        'speed': a[3] if len(a) > 3 and isinstance(a[3], int) else 0}
         elif base == 'name':
             if a and isinstance(a[0], str):
-                self.speaker = a[0]
+                self.speaker = self._speaker_text(a[0])
             if len(a) > 1 and isinstance(a[1], str):
                 self.voice = a[1]
         elif base == 'message':
             if a and isinstance(a[0], str):
-                self.text.append(a[0])
+                self.text.append(self._message_text(a[0], ret=ret))
         elif base == 'hitret':
             # page boundary
             if self.text:

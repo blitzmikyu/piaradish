@@ -64,11 +64,16 @@ def eval_bracket(vm, entries):
         if tag in ('u8', 'u16', 'u32'):
             frame.append(('val', val))
         elif tag == 'str':
-            try:
-                s = val.decode('cp932')
-            except UnicodeDecodeError:
-                from .mesparse import decode_cp932_eudc
-                s = decode_cp932_eudc(val)
+            if isinstance(val, bytes):
+                try:
+                    s = val.decode('cp932')
+                except UnicodeDecodeError:
+                    from .mesparse import decode_cp932_eudc
+                    s = decode_cp932_eudc(val)
+            else:
+                # str operands already decoded — pack substitution writes
+                # English caption text into the bracket in place
+                s = val
             frame.append(('val', s))
         elif tag in ('vare6', 'vare7', 'vare8'):
             frame.append(('ref', tag, val))

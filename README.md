@@ -84,6 +84,14 @@ user locally; the engine reads it at runtime from outside the repo.
   compositing backgrounds + character portraits with index-0 keying.
 * Translation extraction tooling for all three titles
   (`tools/pia_mes_translation_batch.py`, `piaradish/textexport.py`).
+* **Translation overlay packs** (2026-12-24): the piaradish-pack-v1
+  runtime substitution lane — pack build/validate commands in the
+  extraction tool, emission-key resolution wired through the mesvm
+  backends, `{name}`/PUA rendering policy in the presentation seam,
+  choice-caption substitution through the vare8 string store.  Proven
+  end-to-end on both mesvm generations with synthetic packs over real
+  extraction rows (evidence/pack-integration-0001/0002).  Contract and
+  production-ingestion notes: docs/translation-packs.md.
 
 ## Evidence convention
 

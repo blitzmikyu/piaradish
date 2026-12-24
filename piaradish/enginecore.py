@@ -622,8 +622,8 @@ class EngineCore:
         st.voice = voice if isinstance(voice, str) else ''
         self._rec('PiaSystem.name', (label, voice, arg3))
 
-    def message(self, text, n):
-        self._rec('PiaSystem.message', (text, n))
+    def message(self, text, n, key=None):
+        self._rec('PiaSystem.message', (text, n), {'key': key} if key else None)
 
     def hitret(self, hid, a2, a3, a4):
         """1002c650: forward to ADV.hitret with a timing tier substituted for
