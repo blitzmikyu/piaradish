@@ -194,27 +194,39 @@ def _apply_operator(vm, frame, opcode):
         return
     if opcode == 0xbf:
         a, b = binop()
-        push(1 if _num(a) < _num(b) else 0)
+        push(1 if _s32(_num(a)) < _s32(_num(b)) else 0)
         return
     if opcode == 0xc0:
         a, b = binop()
-        push(1 if _num(a) <= _num(b) else 0)
+        push(1 if _s32(_num(a)) <= _s32(_num(b)) else 0)
         return
     if opcode == 0xc1:
         a, b = binop()
-        push(1 if _num(a) > _num(b) else 0)
+        push(1 if _s32(_num(a)) > _s32(_num(b)) else 0)
         return
     if opcode == 0xc2:
         a, b = binop()
-        push(1 if _num(a) >= _num(b) else 0)
+        push(1 if _s32(_num(a)) >= _s32(_num(b)) else 0)
         return
     if opcode == 0xc3:
         a, b = binop()
-        push(1 if a == b else 0)
+        if isinstance(a, str) or isinstance(b, str):
+            push(1 if a == b else 0)
+        else:
+            # dword arithmetic: variable stores and inline operands are
+            # physically 32-bit — negative literals encode as their u32
+            # two's-complement (the corpus shape: ``u32:4294967295`` is
+            # -1, written by scripts testing the -1 offset parameters).
+            # Compare in the signed reading so -1 == 4294967295 exactly
+            # like the retail dword compare.
+            push(1 if _s32(_num(a)) == _s32(_num(b)) else 0)
         return
     if opcode == 0xc4:
         a, b = binop()
-        push(1 if a != b else 0)
+        if isinstance(a, str) or isinstance(b, str):
+            push(1 if a != b else 0)
+        else:
+            push(1 if _s32(_num(a)) != _s32(_num(b)) else 0)
         return
     if opcode == 0xc5:
         a, b = binop()

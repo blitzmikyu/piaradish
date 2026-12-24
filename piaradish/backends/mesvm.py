@@ -834,6 +834,28 @@ class MesVmBackend(ExecutionBackend):
         while 0 <= ip < len(ops) and steps < max_ops:
             steps += 1
             off, opcode, operand = ops[ip]
+
+            # ----------------------------- input-loop rewind (scan-level)
+            # When the body scan of an input loop reaches its exit scan
+            # point with the click latch still clear and the injected
+            # click sequence still in flight, execution re-enters the loop
+            # at its op24 head — the scan-level re-iteration the original
+            # performs once per frame.  The rewind is bounded by the click
+            # sequence itself: once the press/release edge lands in the
+            # script's edge detector, the script's own latch (flags[1355])
+            # scan-skips the body and the loop falls out through its
+            # chain jumps exactly like the original.  A hard iteration cap
+            # guards the no-progress shape honestly.
+            rw = getattr(self, '_loop_rewind', None)
+            if rw is not None and rw[0] == unit and off == rw[2]:
+                if vm.flags[1355] or rw[3] >= 64 or getattr(self, '_armed_menu', None) is None:
+                    self._loop_rewind = None
+                else:
+                    self._loop_rewind = (rw[0], rw[1], rw[2], rw[3] + 1)
+                    rwd = by_off.get(rw[1])
+                    if rwd is not None:
+                        ip = rwd
+                        off, opcode, operand = ops[ip]
             census[opcode] = census.get(opcode, 0) + 1
             if hook is not None:
                 hook(unit, off, opcode)
@@ -909,8 +931,46 @@ class MesVmBackend(ExecutionBackend):
                 vm.cond = result
                 if opcode == 0x13:
                     census['expr-stmt'] = census.get('expr-stmt', 0) + 1
-                else:
-                    census['expr-cond'] = census.get('expr-cond', 0) + 1
+                    ip += 1
+                    continue
+                census['expr-cond'] = census.get('expr-cond', 0) + 1
+                if not result:
+                    # op14 FALSE scan-skips its case body — the chain of
+                    # 0x03/0x04 links to the closing 0x05.  Evidence: the
+                    # SmartAdv generation validated this cascade reading
+                    # end-to-end (AM001B extraction-order proof), and the
+                    # flat-generation transposition is validated by the
+                    # scan-cascade lane (2026-12-24): under scan-skip the
+                    # boot-day scenes produce byte-identical message
+                    # transcripts with strictly fewer instructions (the
+                    # dead non-matching alternatives no longer execute),
+                    # while the pass-through model demonstrably executed
+                    # EVERY elsif alternative unconditionally — for
+                    # MENU.MES that meant running all five title-menu
+                    # branches on any click.  The retail binary corroborates
+                    # the underlying architecture: op14's handler
+                    # (FUN_100452d0) directly repositions the scan pointer
+                    # object+0xe4 through the bracket's inline position
+                    # data, and op05's zero-operand form is a structural
+                    # no-op — consistent with scan-level case threading
+                    # rather than direct fall-through.
+                    #
+                    # EXCEPTION — the op28-case-jump cascade shape: when the
+                    # case body is entered through a conditional op28 case
+                    # jump rather than by fall-through, the cascade threads
+                    # naturally: op28 does not jump when cond is clear, and
+                    # the op04 threader chains to the next test.  Scan-
+                    # skipping there would jump the whole cascade tail past
+                    # every remaining alternative (the lane's isolated
+                    # cascade-boundary defect).  The two shapes are
+                    # distinguished by what immediately follows the op14:
+                    # op28 → natural threading; anything else → skip.
+                    nxt = ops[ip + 1][1] if ip + 1 < len(ops) else None
+                    if nxt == 0x28:
+                        ip += 1
+                        continue
+                    ip = self._scan_skip_thread(ops, ip + 1, by_off)
+                    continue
                 ip += 1
                 continue
             if opcode == 0x03 or opcode == 0x04:
@@ -1034,20 +1094,41 @@ class MesVmBackend(ExecutionBackend):
                         ctx = MenuContext('choice', options, unit=unit,
                                           offset=off,
                                           extra={'ints1000': vm.ints[1000]})
-                        sel = self._present_menu(core, ctx, default=1)
-                        form = vm.ints[1000]
-                        if sel:
-                            vm.ints[800] = sel
-                            if form == 0:
-                                vm.ints[500] = sel - 1
-                            else:
-                                ints10 = vm.ints[1001] + form
-                                vm.ints[500] = ints10 + sel
-                        else:
-                            vm.ints[800] = 0
-                            vm.ints[500] = -1 if form == 0 else vm.ints[1001] + form
                         if getattr(self, 'menu_emulation', 'contract') == 'click':
+                            # click emulation (the scan-cascade lane's
+                            # experimental path): the selection is NOT written
+                            # into the output contract here.  The menu is
+                            # armed; the module's input loop executes, the
+                            # injected press/release sequence is intended to
+                            # land in the script's edge detector through op3b,
+                            # and the module's own writeback bracket computes
+                            # ints[500].  HONEST STATE (2026-12-24): the loop
+                            # now executes and the injection fires, but the
+                            # bare-op2c-as-module-return reading kills the
+                            # loop at the case-cascade boundary before the
+                            # release edge completes — writeback at module
+                            # exit reads (0,0) for all selections, so the
+                            # click path does not yet discriminate.  The
+                            # contract path below remains the correct steering
+                            # mechanism; click mode is experimental scaffolding
+                            # for the scan-model completion lane.  The driver
+                            # presentation happens at the first in-loop op3b
+                            # poll (the registration beat), not here.
                             self._armed_menu = ctx
+                            self._armed_click_phase = 0
+                        else:
+                            sel = self._present_menu(core, ctx, default=1)
+                            form = vm.ints[1000]
+                            if sel:
+                                vm.ints[800] = sel
+                                if form == 0:
+                                    vm.ints[500] = sel - 1
+                                else:
+                                    ints10 = vm.ints[1001] + form
+                                    vm.ints[500] = ints10 + sel
+                            else:
+                                vm.ints[800] = 0
+                                vm.ints[500] = -1 if form == 0 else vm.ints[1001] + form
                         census['menu-choice'] = census.get('menu-choice', 0) + 1
                     elif modname and verb == 13 and not vm.ints[500]:
                         # interactive-menu input steering — the pia3
@@ -1085,6 +1166,21 @@ class MesVmBackend(ExecutionBackend):
                 # module invocation — pops the call stack back to the
                 # caller's op stream.  At top level (empty stack) it is
                 # scan-neutral.
+                #
+                # HONEST UNCERTAINTY (scan-cascade lane 2026-12-24): the
+                # binary ground truth complicates this — FUN_100446d0 is a
+                # case-sensitive script-task executor, and bare op2c sits at
+                # case-cascade fall-through positions inside modules
+                # (PiaSelec+0x5e) where treating it as a return kills the
+                # input loop.  But making it scan-neutral regressed the
+                # byte-exact boot-chain gate AND selection discrimination
+                # (the module scan overruns past its end into dead-case
+                # content), so the return reading is retained as the
+                # lesser-wrong model: it keeps every validated transcript
+                # correct at the cost of the in-loop click path.  The
+                # correct scan-neutral-plus-boundary model needs the scan-
+                # level cascade-end discipline the lane timebox could not
+                # pin — documented in docs/pia12-scan-cascade.md §5.
                 if self.call_stack:
                     ops, ip, by_off, unit = self.call_stack.pop()
                     census['module-return'] = census.get('module-return', 0) + 1
@@ -1172,14 +1268,40 @@ class MesVmBackend(ExecutionBackend):
             if opcode == 0x24:
                 if not operand:
                     # bare form: the message-pump beat of the ADVWin32 input
-                    # loop.  Input state itself arrives through op3b (the
-                    # hotspot/mailbox poll — see the op3b handler); op24 is
-                    # the original's message-loop pump and carries no
-                    # script-visible state in the headless model beyond the
-                    # beat.  Menu interaction (the press/release click
-                    # sequence) is emulated in op3b where the original's
-                    # input state writes land.
+                    # loop — the original blocks here pumping the OS message
+                    # queue until input arrives, then the scan RE-ITERATES
+                    # the loop body: the immediately following op03 jump is
+                    # the loop-exit chain head (its target the scan point the
+                    # body falls out to), and the scan reiteration is what
+                    # re-runs the body per input frame.  The headless model
+                    # cannot represent the blocking wait — there is exactly
+                    # one input event sequence pending (the injected click)
+                    # or none — so the beat arms the rewind pair below and
+                    # otherwise passes through as one quiescent-input
+                    # iteration.
                     census['input-loop'] = census.get('input-loop', 0) + 1
+                    # loop re-iteration: the input loop's body re-scans
+                    # once per frame in the original (op24 IS the rewind
+                    # point — the forward-only jump corpus proves the
+                    # repetition is scan-level, never a bytecode backward
+                    # jump).  The loop shape is fixed: op24, then the
+                    # case-chain head op03 whose target is the loop-exit
+                    # scan point.  Rewind is ONLY armed inside the menu
+                    # module the armed click belongs to — other modules'
+                    # input loops (hitret.mec's text-advance wait is the
+                    # corpus-dominant one) share the op24 idiom but have no
+                    # menu edge detector; spinning them for the menu click
+                    # deadlocks the scene.  In the headless model those
+                    # loops execute one quiescent-input iteration — the
+                    # honest no-input reading: the original blocks on the
+                    # OS message queue there, which the headless host
+                    # cannot represent as anything other than immediate
+                    # quiescent progress.
+                    if unit == 'PIASELEC.MEC' and \
+                            getattr(self, '_armed_menu', None) is not None and \
+                            ip + 1 < len(ops) and ops[ip + 1][1] == 0x03:
+                        exit_off = jump_target(ops[ip + 1][0], ops[ip + 1][2])
+                        self._loop_rewind = (unit, off, exit_off, 0)
                     ip += 1
                     continue
                 # string-manipulation stdlib (FUN_100469d0): first operand
@@ -1212,9 +1334,10 @@ class MesVmBackend(ExecutionBackend):
                 ip += 1
                 continue
             if opcode == 0x28:
-                # u32 operand — the jump-table/dispatch selector value in
-                # the menu scenes.  Recorded; semantics pending.
-                core._rec('mesvm.op28', (operand,))
+                # computed case-jump — implemented above (the variable-
+                # writing op section, line ordering keeps this branch dead;
+                # retained as a defensive pass-through so a future reorder
+                # never falls into the honest-stop path for a semantic op).
                 ip += 1
                 continue
 
@@ -1256,6 +1379,16 @@ class MesVmBackend(ExecutionBackend):
                           resolved)
                 census['input-poll'] = census.get('input-poll', 0) + 1
                 armed = getattr(self, '_armed_menu', None)
+                if armed is not None and unit != 'PIASELEC.MEC':
+                    # the click sequence belongs to the menu module's own
+                    # input loop.  Other modules' input loops (hitret.mec's
+                    # text-advance wait is the corpus-dominant one) share
+                    # the op3b/op24 idiom — injecting there would consume
+                    # the click in a loop that has no menu edge detector,
+                    # exactly the phase-confusion defect the scan-cascade
+                    # lane isolated.  The sequence only progresses in the
+                    # menu module itself.
+                    armed = None
                 if armed is not None:
                     phase = getattr(self, '_armed_click_phase', 0)
                     if phase == 0:
