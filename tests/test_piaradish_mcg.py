@@ -1,12 +1,11 @@
-"""Game-data-free tests for piaradish/mcg.py — the LZSS decoder and the
-row-unrotation machinery.
+"""Game-data-free tests for piaradish/mcg.py — the LZSS decoder, the
+row-unrotation machinery, and the mask-guided bustup derotation.
 
-NOTE (2026-12-24): the per-row rotation model implemented by unrotate_rows
-is REFUTED for the transparent bustup family — see
-docs/pia3-sprite-decode-analysis-2.md.  These tests pin the behavior of the
-machinery as-implemented (a vertical-smoothness approximation) so the
-eventual correct bustup-encoding implementation has a differential target.
-They deliberately do NOT assert that unrotated output is correct artwork.
+NOTE (2026-12-24, updated): the bustup encoding is RESOLVED — rows are
+circularly rotated per-row and recovered through the sibling silhouette
+mask; see the module comment in piaradish/mcg.py.  unrotate_rows is the
+fallback approximation for maskless files, not the primary path.  These
+tests pin the behavior of both paths with synthetic data.
 """
 import os
 import sys
@@ -16,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from piaradish.mcg import (
     lzss_decode, unrotate_rows, needs_unrotate, _vertical_coherence,
-    UNROTATE_IMPROVEMENT_THRESHOLD)
+    mask_guided_derotate, UNROTATE_IMPROVEMENT_THRESHOLD)
 
 
 def encode_lzss_literals(data):
@@ -125,6 +124,79 @@ class UnrotateTests(unittest.TestCase):
     def test_threshold_constant_documented(self):
         # pin the gate constant; the value is load-bearing for correct files
         self.assertEqual(UNROTATE_IMPROVEMENT_THRESHOLD, 0.10)
+
+
+class MaskGuidedDerotateTests(unittest.TestCase):
+    """Synthetic round-trip: build a correct image, rotate its rows, verify
+    the mask-guided recovery restores the original byte-exactly."""
+
+    def _sprite(self, w, h):
+        """A synthetic opaque-blob sprite: rows carry a centred ellipse-ish
+        blob of varying-width content, value 1 elsewhere (transparent key in
+        the stream encoding)."""
+        rows = []
+        maskrows = []
+        for y in range(h):
+            # blob half-width grows then shrinks
+            hw = int((w // 3) * (1 - abs(y - h / 2) / (h / 2)) + 2)
+            cx = w // 2
+            row = bytearray([1] * w)
+            mrow = bytearray(w)
+            for x in range(max(0, cx - hw), min(w, cx + hw)):
+                row[x] = 10 + (x + y) % 200  # non-1 content
+                mrow[x] = 0x10  # opaque in the mask encoding
+            rows.append(bytes(row))
+            maskrows.append(bytes(mrow))
+        return rows, maskrows
+
+    def test_roundtrip_exact(self):
+        w, h = 40, 30
+        rows, maskrows = self._sprite(w, h)
+        # rotate each row by a pseudo-random per-row amount, stream order
+        rots = [(y * 37 + 11) % w for y in range(h)]
+        stream = bytearray()
+        for y in range(h):
+            r = rots[y]
+            row = rows[y]
+            # rotated stream row: stream[x] = orig[(x + r) % w] inversion:
+            # the recovery uses corrected[x] = stream[(x + rot) % w], so build
+            # stream[x] = orig[(x - r) mod w]... use the same form as the
+            # recovery inverse: stream[(x+r)%w] pattern means we must store
+            # stream[x] = orig[(x - r) % w] so that reading at (x+r) recovers
+            # orig[x].
+            stream += bytes(row[(x - r) % w] for x in range(w))
+        stride = w  # already aligned
+        mask = b''.join(maskrows)
+        out = mask_guided_derotate(bytes(stream), stride, w, h, mask, w)
+        self.assertIsNotNone(out)
+        # after recovery: content pixels match the original artwork where
+        # opaque; transparent stream-1 pixels are remapped to key index 0.
+        for y in range(h):
+            for x in range(w):
+                got = out[y * stride + x]
+                if maskrows[y][x]:
+                    self.assertEqual(got, rows[y][x], f"opaque pixel {x},{y}")
+                else:
+                    self.assertEqual(got, 0, f"transparent pixel {x},{y}")
+
+    def test_unrotated_file_returns_none(self):
+        # a stream whose rows already agree with the mask at rotation 0
+        # must pass through as 'not rotated' (None) so correctly-encoded
+        # files are never mangled.
+        w, h = 24, 10
+        rows, maskrows = self._sprite(w, h)
+        stream = b''.join(rows)
+        mask = b''.join(maskrows)
+        out = mask_guided_derotate(stream, w, w, h, mask, w)
+        self.assertIsNone(out)
+
+    def test_dimension_mismatch_returns_none(self):
+        w, h = 24, 10
+        rows, maskrows = self._sprite(w, h)
+        stream = b''.join(rows)
+        # mask too short
+        out = mask_guided_derotate(stream, w, w, h, b'\x10' * 10, w)
+        self.assertIsNone(out)
 
 
 if __name__ == '__main__':

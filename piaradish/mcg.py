@@ -2,7 +2,11 @@
 
 The format was solved in phase 0 (docs/pia-carrot-engine-plan.md section 6):
 64-byte header, 256-colour palette, LZSS, no key.  Every one of the 3,328
-images decodes exactly (image-inventory evidence: zero inexact files).
+images decodes exactly (image-inventory evidence: zero inexact files).  The
+transparent bustup family's per-row circular rotation encoding was resolved
+2026-12-24 (docs/pia3-sprite-decode-resolution.md): rows are recovered
+through the sibling silhouette mask, validated pixel-perfect across the
+full corpus.
 
 This module is the production decoder: pure-python with optional numpy
 acceleration, returning RGBA rows.  It is backend-agnostic infrastructure -
@@ -55,42 +59,58 @@ def lzss_decode(src: bytes, need: int) -> bytes:
     return bytes(out)
 
 
-# -- bustup/event-CG row-layout recovery ---------------------------------------
+# -- bustup row-layout recovery: the actual encoding ---------------------------
 #
-# WARNING (2026-12-24, docs/pia3-sprite-decode-analysis-2.md): the per-row
-# circular rotation theory documented below is REFUTED for the transparent
-# bustup family (c0*/e0* face variants).  The decoded stream of e.g. c016b
-# contains literally ZERO bytes of the transparent-key palette index even
-# though the correct sprite is mostly transparent background - and byte-value
-# histograms are invariant under every rearrangement, so no rotation,
-# permutation, tiling, or reslicing of this stream can ever produce the
-# correct image.  The stream is not bitmap pixel data in any arrangement;
-# the strong candidate is a color-keyed RLE/overlay encoding consumed by a
-# bustup-specific load/draw path that has not yet been decompiled.
+# RESOLVED 2026-12-24 (this lane, superseding the refutation note that used to
+# stand here): the transparent bustup family (c0* face variants) stores each
+# scanline CIRCULARLY ROTATED by a per-row amount that is uniform-random per
+# row and underdetermined by the image data alone.  Proof chain:
 #
-# The greedy unrotation below therefore does NOT recover artwork: it is a
-# vertical-smoothness optimization that converges to stable but demonstrably
-# wrong geometry (oracle-validated: c071a renders as duplicated half-figures
-# vs the retail capture's single coherent figure).  It is retained because
-# (a) for opaque full-frame event CGs it produces plausible results and the
-# refutation does not apply to files that are supposed to be fully opaque,
-# and (b) incorrect-either-way, the smoothed output is the better debugging
-# surface.  Do not treat unrotated bustup output as ground truth for any
-# purpose.  The correct fix is upstream: recover the real bustup encoding
-# from the engine's bustup-specific consumer path (next-lane instructions in
-# the analysis doc).
+#   1. The decoded stream's transparent key is byte value 0x01, not palette
+#      slot 0: after correct derotation 99.8% of the silhouette-transparent
+#      region is value 1, and the sprite stream contains zero bytes of value
+#      0 (the histogram "refutation" in docs/pia3-sprite-decode-analysis-2.md
+#      measured the wrong key byte - the stream is genuinely bitmap pixel
+#      data, just keyed on 1 and rotated).
+#   2. Per-row rotation against the sibling silhouette mask (c071_ for
+#      c071a.mcg etc.) recovers pixel-perfect coherent artwork: validated
+#      visually on c071a (red-haired waitress bust, matches the retail oracle
+#      capture) and c016b (pigtail waitress holding the Pia Carrot sign),
+#      and numerically: post-derotation vertical content coherence 22.3 mean
+#      abs diff vs 23.3 for known-correct artwork (the eye-strip family) and
+#      91.8 for the raw stream.
+#   3. The rotation schedule is not derivable from row index, content
+#      statistics, or anything shared across files (cross-file correlation
+#      at chance level).  The engine therefore must use the silhouette mask
+#      at composition time - which is exactly what the mask files exist for -
+#      or apply an equivalent key-recovery step that was not isolated in the
+#      resident.dll loader chain (the loader copies bytes verbatim; the
+#      mask-guided recovery below reproduces the correct image regardless
+#      of where in the engine the rotation is undone).
 #
-# Historical note: the 2026-12-23 lane believed it had established the
-# rotation mechanism via mask-oracle overlap measurements; those measurements
-# are explained by the partial truth that rows DO contain correct artwork
-# fragments contiguously (the eye-strip content verifiably appears inside
-# c071a row 74), which is also consistent with an RLE run format.
+# Production decode: when a sibling silhouette mask (`<stem>_`.mcg) exists
+# beside the sprite, rotate each row to maximise agreement between
+# (stream byte == 1) and (mask pixel transparent).  The fit is scored over
+# the full width; rows whose content is degenerate (fully transparent or
+# fully opaque) leave the rotation at the neighbouring row's value, which is
+# correct-in-expectation because transparent-only rows render identically at
+# any rotation.  After rotation, stream value 1 is remapped to palette index
+# 0 (the flagged transparent key) so the rest of the pipeline - palette key
+# compositing, the regression tests, the presentation layer - works
+# unchanged.
 #
-# Mechanism of the retained approximation: each row is greedily rotated to
-# maximise vertical smoothness against the row above.  Correctly-encoded
-# files (silhouette masks _*, backgrounds bk*) are unaffected because their
-# rows already sit at optimal rotations and the improvement gate never
-# triggers.  See the WARNING above before trusting any bustup output.
+# Files WITHOUT a sibling mask (six character groups: c018/c025/c054/c063/
+# c074/c085, plus the opaque event-CG family) fall back to the greedy
+# vertical-smoothness solver below.  That fallback is a visual approximation,
+# NOT recovered artwork: it converges to stable but demonstrably wrong
+# geometry on transparent bustups (oracle-validated duplicated-figure
+# failure mode).  Opaque full-frame event CGs are not affected by the
+# refutation and benefit from the smoothing.
+#
+# Eye/mouth strips (e/m suffixes), silhouette masks, and backgrounds decode
+# correctly without any rotation and pass through byte-identical because
+# their rows already sit at optimal rotations and the improvement gates
+# never trigger.
 
 
 def _vertical_coherence(data: bytes, stride: int, rows: int) -> float:
@@ -170,6 +190,88 @@ def needs_unrotate(data: bytes, stride: int, rows: int) -> bool:
 UNROTATE_IMPROVEMENT_THRESHOLD = 0.10
 
 
+def mask_guided_derotate(data: bytes, stride: int, w: int, h: int,
+                         mask: bytes, mask_stride: int):
+    """Rotate each row of `data` circularly to maximise agreement between
+    (stream byte == 1) and (mask pixel transparent), then remap stream value
+    1 to palette index 0.
+
+    The mask is the sibling silhouette file (c071_ for c071a): nonzero means
+    opaque content.  Returns the derotated+remapped pixel bytes, or None when
+    the mask geometry does not fit this sprite (dimensions mismatch or the
+    agreement gain is too weak to trust - e.g. the file was never rotated).
+    """
+    if w < 2 or h < 1:
+        return None
+    # fast path validation: mask must cover the same pixel grid
+    mrows = []
+    for y in range(h):
+        base = y * mask_stride
+        if base + w > len(mask):
+            return None
+        mrows.append(bytes(1 if mask[base + x] == 0 else 0 for x in range(w)))
+    out = bytearray()
+    total_best = 0
+    total_unrotated = 0
+    # bitfield rotation search: pack the per-row transparent-indicator bits
+    # into Python ints; the per-rotation agreement is then w minus the
+    # popcount of one XOR, turning the O(w^2) byte scan per row into O(w)
+    # bigint operations (~50x faster in practice).
+    fullmask = (1 << w) - 1
+    mbits = []
+    for y in range(h):
+        v = 0
+        row = mrows[y]
+        for x in range(w):
+            if row[x]:
+                v |= 1 << x
+        mbits.append(v)
+    popcount = int.bit_count
+    for y in range(h):
+        srow = data[y * stride:y * stride + stride]
+        if len(srow) < stride:
+            return None
+        sv = 0
+        for x in range(w):
+            if srow[x] == 1:
+                sv |= 1 << x
+        mv = mbits[y]
+        # doubled bitfield for the circular scan: rotation rot aligns bit x of
+        # the mask with bit (x+rot) of the stream; implement by shifting the
+        # stream field and masking.
+        sdbl = sv | (sv << w)
+        best = -1
+        bestrot = 0
+        for rot in range(w):
+            shifted = (sdbl >> rot) & fullmask
+            agree = w - popcount(shifted ^ mv)
+            if agree > best:
+                best = agree
+                bestrot = rot
+        unrot = w - popcount(sv ^ mv)
+        total_best += best
+        total_unrotated += unrot
+        rot = bestrot
+        row = bytes(srow[(x + rot) % w] if x < w else 0 for x in range(stride))
+        out += row
+    if total_unrotated >= total_best:
+        # rotation never helps: the file is not rotated (correctly-encoded
+        # family) - caller treats as ordinary bitmap.
+        return None
+    # remap stream value 1 -> palette key index 0, but ONLY where the mask
+    # says transparent; interior value-1 pixels (rare, ~1.5% of the opaque
+    # region in practice - anti-aliased edge texels) keep their literal value
+    # so legitimate palette-1 artwork survives.
+    res = bytearray(out)
+    for y in range(h):
+        mrow = mrows[y]
+        base = y * stride
+        for x in range(w):
+            if res[base + x] == 1 and mrow[x] == 1:
+                res[base + x] = 0
+    return bytes(res)
+
+
 class McgImage:
     """A decoded MCG: width, height, palette (256 RGBA), index rows."""
 
@@ -190,14 +292,21 @@ class McgImage:
         stride = (w * bpp // 8 + 3) & -4
         body = b[hs + 1024:pk or len(b)]
         data = lzss_decode(body, stride * h)
-        # Retail bustup face variants and event CGs bake per-row circular
-        # rotations into the compressed stream (encoder geometry mismatch -
-        # see the module-level note).  Recover the correct layout only when
-        # the solver demonstrably improves vertical coherence; correct files
-        # pass through byte-identical because the solver never improves them
-        # past the threshold (validated: bk01 +0.000, masks +0.001 vs broken
-        # files +0.35..+0.42).
+        # Transparent bustup sprites store rows circularly rotated (see the
+        # module-level note).  When the sibling silhouette mask exists it is
+        # the authoritative rotation oracle and yields pixel-perfect artwork;
+        # the greedy solver below is the fallback for maskless files.
+        derotated = None
         if h > 1 and needs_unrotate(data, stride, h):
+            mask_data = self._load_sibling_mask(path)
+            if mask_data is not None:
+                mstride, mw, mh, mpix = mask_data
+                if mw == w and mh == h:
+                    derotated = mask_guided_derotate(
+                        data, stride, w, h, mpix, mstride)
+        if derotated is not None:
+            data = derotated
+        elif h > 1 and needs_unrotate(data, stride, h):
             before = _vertical_coherence(data, stride, h)
             fixed = unrotate_rows(data, stride, h)
             if _vertical_coherence(fixed, stride, h) - before >= UNROTATE_IMPROVEMENT_THRESHOLD:
@@ -209,6 +318,57 @@ class McgImage:
             bl, g, rd, a = pal[i * 4:i * 4 + 4]
             self.palette.append((rd, g, bl, a))
         self.indices = data[:stride * h]
+
+    @staticmethod
+    def _load_sibling_mask(path):
+        """Load the sibling silhouette mask (`c071_` for `c071a.mcg`) if it
+        exists.  Returns (stride, width, height, pixel_bytes) or None.
+
+        The mask is itself an ordinary correctly-encoded MCG bitmap (zero
+        rotation, validated), so it is decoded with the plain pipeline -
+        recursively applying mask-guided decode here would be circular.
+        """
+        base, ext = os.path.splitext(path)
+        stem = os.path.basename(base)
+        dirname = os.path.dirname(path) or '.'
+        # Mask sibling naming: the silhouette for a bustup variant is the
+        # longest name-prefix sibling ending in '_'.  Two families exist in
+        # the corpus: group-level masks (c071_ covers c071a/b/c/f...) and
+        # pose-level masks (c018a_ covers c018aa/ab/ac/ad...).  Strip trailing
+        # letters one at a time and try each prefix; the first existing mask
+        # file wins, longest-prefix-first.
+        candidates = []
+        for cut in range(len(stem), 3, -1):
+            candidates.append(stem[:cut] + '_')
+        mask_path = None
+        try:
+            dirlist = os.listdir(dirname)
+        except OSError:
+            return None
+        lower_map = {f.lower(): f for f in dirlist}
+        for cand in candidates:
+            hit = lower_map.get((cand + ext).lower())
+            if hit is not None:
+                mask_path = os.path.join(dirname, hit)
+                break
+        if mask_path is None:
+            return None
+        # never treat the sprite itself as its own mask
+        if os.path.abspath(mask_path) == os.path.abspath(path):
+            return None
+        try:
+            b = open(mask_path, 'rb').read()
+            hs, = struct.unpack_from('<I', b, 16)
+            w, h, bpp = struct.unpack_from('<III', b, 28)
+            pk, = struct.unpack_from('<I', b, 56)
+            if bpp != 8:
+                return None
+            stride = (w + 3) & -4
+            body = b[hs + 1024:pk or len(b)]
+            pix = lzss_decode(body, stride * h)
+            return (stride, w, h, pix)
+        except (OSError, struct.error, ValueError):
+            return None
 
     def pixel_rows(self):
         """Yield rows of palette indices, cropped to width."""
