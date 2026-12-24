@@ -73,9 +73,15 @@ user locally; the engine reads it at runtime from outside the repo.
   Remaining for a complete playthrough: extras (minigames, mga scenes,
   effects) and frame-exact reference-capture validation of the screens.
 * **Pia Carrot 2**: mesvm execution semantics delivered — expression
-  evaluator, control flow, modules; 401/401 corpus execution.
+  evaluator, control flow, modules; 401/401 corpus execution. Visual slice
+  delivered (2026-12-24): the surface-number compositor interpretation of
+  the recorded presentation ops — backgrounds/busts/event CGs composite
+  with correct chroma-key transparency; see docs/pia12-visual-model.md.
 * **Pia Carrot 1**: extraction complete — smartadv grammar extension,
-  341/341 scripts parse (14,523 translation rows / 59 batches).
+  341/341 scripts parse (14,523 translation rows / 59 batches). Visual
+  slice delivered (2026-12-24): image key 63 solved (312/312 MCG + 50/50
+  MCA corpus-validated), the SmartAdv staging/slot display protocol
+  compositing backgrounds + character portraits with index-0 keying.
 * Translation extraction tooling for all three titles
   (`tools/pia_mes_translation_batch.py`, `piaradish/textexport.py`).
 

@@ -514,8 +514,15 @@ class MesVmBackend(ExecutionBackend):
                 continue
             if opcode == 0x2f:
                 # scriptswap bind — presentation-class in the headless
-                # model (buffer reload); recorded.
-                core._rec('mesvm.scriptswap', tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else ())
+                # model (buffer reload); recorded.  The record carries the
+                # live strs[9] staging-channel value as resolution context —
+                # the corpus display protocol stages the image name in
+                # strs[9] immediately before the op (evidence: AM001's
+                # ``strs[9]='Back06'+'.MCG'; op2f 24``), and posthoc trace
+                # consumers cannot reconstruct the live value otherwise.
+                params = [_sanitize_param(p) for p in operand] if isinstance(operand, list) else []
+                core._rec('mesvm.scriptswap', tuple(params),
+                          {9: vm.strs[9], 10: vm.strs[10]})
                 census['scriptswap'] = census.get('scriptswap', 0) + 1
                 ip += 1
                 continue
@@ -582,8 +589,24 @@ class MesVmBackend(ExecutionBackend):
             # --------------------------------------------- presentation
             if opcode in PRESENTATION_OPS:
                 census['presentation'] = census.get('presentation', 0) + 1
+                # presentation operands resolve against the LIVE variable
+                # stores — the record carries the resolved values as its
+                # ret-context so posthoc presentation consumers (the visual
+                # interpreter family) never reconstruct time-varying state.
+                # Shape: {index: value} for every vare6/7/8 operand present.
+                resolved = None
+                if isinstance(operand, list):
+                    resolved = {}
+                    for tag, val in operand:
+                        if tag == 'vare6':
+                            resolved[val] = vm.flags[val] if 0 <= val < len(vm.flags) else 0
+                        elif tag == 'vare7':
+                            resolved[val] = vm.ints[val] if 0 <= val < len(vm.ints) else 0
+                        elif tag == 'vare8':
+                            resolved[val] = vm.strs[val] if 0 <= val < len(vm.strs) else ''
                 core._rec('mesvm.' + PRESENTATION_OPS[opcode],
-                          tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else ())
+                          tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else (),
+                          resolved)
                 ip += 1
                 continue
 
@@ -707,6 +730,20 @@ class MesVmBackend(ExecutionBackend):
                 ip += 1
                 continue
             if opcode == 0x02:
+                # end op.  Inside a module invocation (call stack non-empty)
+                # the original terminates the module TASK, not the script
+                # object — execution resumes in the caller exactly like the
+                # 0x2c end-of-module path.  Evidence: draw.mec/PiaMes.mec
+                # close their dispatch bodies with op02 after op2c-shaped
+                # cleanup paths, and scene scripts (7M27D) continue emitting
+                # text after module invocations; treating op02 as unit death
+                # inside a module kills the whole scene at the first redraw
+                # (visual-lane evidence: 7M27D died at ins 175 with the
+                # call stack 1 deep before this fix).
+                if self.call_stack:
+                    ops, ip, by_off, unit = self.call_stack.pop()
+                    census['module-return'] = census.get('module-return', 0) + 1
+                    continue
                 exit_reason = 'end-op'
                 break
             if opcode in BRACKET_OPS:
@@ -721,10 +758,20 @@ class MesVmBackend(ExecutionBackend):
             if opcode == 0x03 or opcode == 0x04:
                 # jump family — recovered semantics (evidence: the save.mec
                 # computed-dispatch threads only under this reading):
-                #   0x03 unconditional jump;
+                #   0x03 jump when the condition register is SET;
                 #   0x04 jump when the condition register is CLEAR —
                 # the chain-threader in the test/dispatch sequences
                 # (op14-test -> op28-case-jump -> op04-next-test).
+                # NOTE the lane doc's line "0x03 unconditional jump" is a
+                # documentation bug — the same document's polarity table
+                # (op03 jump-if-set / op04 jump-if-clear) is what the
+                # boot-day 37/37 subsequence validated, and it is the only
+                # reading under which the if/else threading ``op22 test ->
+                # op03 short -> body -> op04 long`` can execute bodies at
+                # all.  The visual lane pinned this empirically: under the
+                # unconditional reading the opening scene's background-id
+                # assignment (guarded by ``op14 12 != ints[538] -> op03``)
+                # never fired, leaving ints[538] at 0 forever.
                 # Targets use the generation-shared base rule validated
                 # 97,883/97,883 on this corpus (operand + position of the
                 # e4 tag byte).
@@ -955,8 +1002,24 @@ class MesVmBackend(ExecutionBackend):
             # --------------------------------------------- presentation
             if opcode in PRESENTATION_OPS:
                 census['presentation'] = census.get('presentation', 0) + 1
+                # presentation operands resolve against the LIVE variable
+                # stores — the record carries the resolved values as its
+                # ret-context so posthoc presentation consumers (the visual
+                # interpreter family) never reconstruct time-varying state.
+                # Shape: {index: value} for every vare6/7/8 operand present.
+                resolved = None
+                if isinstance(operand, list):
+                    resolved = {}
+                    for tag, val in operand:
+                        if tag == 'vare6':
+                            resolved[val] = vm.flags[val] if 0 <= val < len(vm.flags) else 0
+                        elif tag == 'vare7':
+                            resolved[val] = vm.ints[val] if 0 <= val < len(vm.ints) else 0
+                        elif tag == 'vare8':
+                            resolved[val] = vm.strs[val] if 0 <= val < len(vm.strs) else ''
                 core._rec('mesvm.' + PRESENTATION_OPS[opcode],
-                          tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else ())
+                          tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else (),
+                          resolved)
                 ip += 1
                 continue
 
