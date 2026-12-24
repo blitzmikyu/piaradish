@@ -57,23 +57,40 @@ def lzss_decode(src: bytes, need: int) -> bytes:
 
 # -- bustup/event-CG row-layout recovery ---------------------------------------
 #
-# The 2026-12-23 layout-resolution lane (docs/pia3-sprite-layout-analysis.md)
-# established the defect mechanism precisely.  Large bustup face variants
-# (c0*a/b/c/d) and event CGs (cg/0*, e0*) decode to streams of complete,
-# pixel-correct scanlines that are each circularly rotated by an independent
-# pseudo-random offset (and mildly vertically permuted) - the signature of an
-# encoder-side geometry mismatch baked into the retail data, not a decoder
-# error.  The LZSS pipeline itself is bit-exact against the native machine
-# code and the engine's blit path reads plain bottom-up rows with no tiling.
+# WARNING (2026-12-24, docs/pia3-sprite-decode-analysis-2.md): the per-row
+# circular rotation theory documented below is REFUTED for the transparent
+# bustup family (c0*/e0* face variants).  The decoded stream of e.g. c016b
+# contains literally ZERO bytes of the transparent-key palette index even
+# though the correct sprite is mostly transparent background - and byte-value
+# histograms are invariant under every rearrangement, so no rotation,
+# permutation, tiling, or reslicing of this stream can ever produce the
+# correct image.  The stream is not bitmap pixel data in any arrangement;
+# the strong candidate is a color-keyed RLE/overlay encoding consumed by a
+# bustup-specific load/draw path that has not yet been decompiled.
 #
-# Because rotations are data-inherent and not derivable arithmetically, the
-# correct layout is recovered data-drivenly: each row is rotated to maximise
-# vertical smoothness against the already-recovered row above (greedy
-# top-down dynamic programming over the rotation group).  This reconstructs
-# pixel-correct images validated against reference evidence: cg/001 noise ->
-# crisp restaurant celebration scene, c016b noise -> clean character bust.
-# Correctly-encoded files (silhouette masks _*, backgrounds bk*) are
-# unaffected because their rotations converge to near-identity.
+# The greedy unrotation below therefore does NOT recover artwork: it is a
+# vertical-smoothness optimization that converges to stable but demonstrably
+# wrong geometry (oracle-validated: c071a renders as duplicated half-figures
+# vs the retail capture's single coherent figure).  It is retained because
+# (a) for opaque full-frame event CGs it produces plausible results and the
+# refutation does not apply to files that are supposed to be fully opaque,
+# and (b) incorrect-either-way, the smoothed output is the better debugging
+# surface.  Do not treat unrotated bustup output as ground truth for any
+# purpose.  The correct fix is upstream: recover the real bustup encoding
+# from the engine's bustup-specific consumer path (next-lane instructions in
+# the analysis doc).
+#
+# Historical note: the 2026-12-23 lane believed it had established the
+# rotation mechanism via mask-oracle overlap measurements; those measurements
+# are explained by the partial truth that rows DO contain correct artwork
+# fragments contiguously (the eye-strip content verifiably appears inside
+# c071a row 74), which is also consistent with an RLE run format.
+#
+# Mechanism of the retained approximation: each row is greedily rotated to
+# maximise vertical smoothness against the row above.  Correctly-encoded
+# files (silhouette masks _*, backgrounds bk*) are unaffected because their
+# rows already sit at optimal rotations and the improvement gate never
+# triggers.  See the WARNING above before trusting any bustup output.
 
 
 def _vertical_coherence(data: bytes, stride: int, rows: int) -> float:
