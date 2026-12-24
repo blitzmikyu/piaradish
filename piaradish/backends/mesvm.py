@@ -40,6 +40,7 @@ from ..enginecore import EngineCore
 from ..mesparse import ParseError, parse_script, text_of, jump_target
 from ..mesexec import eval_bracket
 from ..pack import mes_line_key, mes_choice_key
+from ..interaction import MenuContext, captions_from_vm
 
 # opcode census tags for structural reporting
 JUMP_OPS = (0x03, 0x04)
@@ -520,9 +521,16 @@ class MesVmBackend(ExecutionBackend):
                     census['op24-test'] = census.get('op24-test', 0) + 1
                     ip += 1
                     continue
-                # bare form: the input loop — the menu-select steering
-                # answer models the click (pia2 selectStart precedent).
-                core._answer('menu-select', 1)
+                # bare form: the input loop — the wait-for-input beat.
+                # The interaction seam: the SmartAdv menu construct is the
+                # hotspot-table cascade documented in the visual lane —
+                # captions are not vare8-staged in this generation (the
+                # menu art is pre-rendered plates), so the context is the
+                # input point itself; the selection steers the op28
+                # cascade's dispatch through the same menu-select answer.
+                ctx = MenuContext('hotspot', [], unit=unit, offset=off)
+                sel = self._present_menu(core, ctx, default=1)
+                vm.ints[800] = sel
                 census['input-loop'] = census.get('input-loop', 0) + 1
                 ip += 1
                 continue
@@ -807,6 +815,10 @@ class MesVmBackend(ExecutionBackend):
             by_off[off] = i
         ip = 0
         steps = 0
+        # optional per-op execution hook (validation/evidence affordance):
+        # when self.exec_hook is set it is called as hook(unit, off, opcode)
+        # before each op executes — used by the interaction-lane tracers.
+        hook = getattr(self, 'exec_hook', None)
         # display-line assembly mirroring the translation extraction lane:
         # a line is a run of text ops joined by 0x38 name-inserts, broken
         # by any other opcode; speaker labels are self-contained units.
@@ -823,6 +835,8 @@ class MesVmBackend(ExecutionBackend):
             steps += 1
             off, opcode, operand = ops[ip]
             census[opcode] = census.get(opcode, 0) + 1
+            if hook is not None:
+                hook(unit, off, opcode)
 
             # ------------------------------------------------ structural
             if opcode == TEXT_OP:
@@ -974,7 +988,68 @@ class MesVmBackend(ExecutionBackend):
                     modname = self.modules.get(verb)
                     census['module-invoke'] = census.get('module-invoke', 0) + 1
                     core._rec('mesvm.module-invoke', (verb, modname))
-                    if modname and verb == 13 and not vm.ints[500]:
+                    if modname and verb == 10:
+                        # PiaSelec — the in-scene choice menu.  Interaction
+                        # seam (the menu-interaction lane): the presented
+                        # captions live in the vare8 store at strs[10..12]
+                        # right now — the caller wrote them immediately
+                        # before the invoke.  The host presents the menu
+                        # through the driver and writes the selection
+                        # result into the module's output contract —
+                        # ints[500] — using the module's own writeback
+                        # arithmetic (evidence: PiaSelec.mec disassembly):
+                        #
+                        # * form 0 (ints[1000]==0 — the 2/3-choice vertical
+                        #   strip): writeback at +0x07b1 is
+                        #   ``ints[500] = ints[800] - 1`` with ints[800]
+                        #   the 1-based clicked ordinal — so selection N
+                        #   yields ints[500] = N-1 (the caller's
+                        #   first-option-falls-through dispatch shape).
+                        # * forms 1/2: the writeback at +0x1324 is
+                        #   ``ints[500] = ints[10] + ints[800] - 1 + 1``
+                        #   with ``ints[10] = ints[1001] + ints[1000]``
+                        #   computed at +0x0f2f.
+                        #
+                        # HONEST FIDELITY NOTE: this is host-side menu
+                        # steering at the module contract level — the same
+                        # class as the pia3 native-screen answer steering.
+                        # The in-module input loop (op3b hotspot polls,
+                        # the press/release click edge, hover redraws) is
+                        # NOT emulated: the loop's scan-protocol cascade
+                        # threading degenerates in the headless flat-scan
+                        # model (documented in
+                        # docs/pia12-menu-interaction.md — the case-
+                        # cascade alternator threading is a scan-model
+                        # artifact whose direct-execution reading skips
+                        # the loop body entirely).  What the contract
+                        # injection guarantees is exact: the presented
+                        # captions are the game's real ones, the selection
+                        # range clamps to the presented options, and the
+                        # written ints[500] is bit-identical to what the
+                        # module's own writeback would produce for the
+                        # same click.  The experimental click-sequence
+                        # emulation remains available through
+                        # ``backend.menu_emulation = 'click'``.
+                        options = captions_from_vm(vm, 10, 3)
+                        ctx = MenuContext('choice', options, unit=unit,
+                                          offset=off,
+                                          extra={'ints1000': vm.ints[1000]})
+                        sel = self._present_menu(core, ctx, default=1)
+                        form = vm.ints[1000]
+                        if sel:
+                            vm.ints[800] = sel
+                            if form == 0:
+                                vm.ints[500] = sel - 1
+                            else:
+                                ints10 = vm.ints[1001] + form
+                                vm.ints[500] = ints10 + sel
+                        else:
+                            vm.ints[800] = 0
+                            vm.ints[500] = -1 if form == 0 else vm.ints[1001] + form
+                        if getattr(self, 'menu_emulation', 'contract') == 'click':
+                            self._armed_menu = ctx
+                        census['menu-choice'] = census.get('menu-choice', 0) + 1
+                    elif modname and verb == 13 and not vm.ints[500]:
                         # interactive-menu input steering — the pia3
                         # selectStart precedent: the original writes the
                         # clicked hotspot index into ints[800] inside the
@@ -1095,6 +1170,18 @@ class MesVmBackend(ExecutionBackend):
 
             # -------------------------------------- string stdlib family
             if opcode == 0x24:
+                if not operand:
+                    # bare form: the message-pump beat of the ADVWin32 input
+                    # loop.  Input state itself arrives through op3b (the
+                    # hotspot/mailbox poll — see the op3b handler); op24 is
+                    # the original's message-loop pump and carries no
+                    # script-visible state in the headless model beyond the
+                    # beat.  Menu interaction (the press/release click
+                    # sequence) is emulated in op3b where the original's
+                    # input state writes land.
+                    census['input-loop'] = census.get('input-loop', 0) + 1
+                    ip += 1
+                    continue
                 # string-manipulation stdlib (FUN_100469d0): first operand
                 # selects the sub-function — 0 string copy/find, 1 length,
                 # 2 format, 3 compare-position, 4 case-transform; results
@@ -1128,6 +1215,91 @@ class MesVmBackend(ExecutionBackend):
                 # u32 operand — the jump-table/dispatch selector value in
                 # the menu scenes.  Recorded; semantics pending.
                 core._rec('mesvm.op28', (operand,))
+                ip += 1
+                continue
+
+            # ----------------------------------------- input-state poll
+            if opcode == 0x3b:
+                # the input-state poll/registration op (SYSTEM.UNT
+                # 0x10038990).  Operand form registers the output mailboxes
+                # — flags[1356]/[1357] the mouse button state, ints[800]
+                # the 1-based clicked hotspot ordinal — and polls the live
+                # input state into them; the bare form unregisters.  The
+                # script-side click protocol (PiaSelec/PiaMenu/MENU loop
+                # evidence) is an EDGE detector: the loop mirrors
+                # flags[1356] into flags[1358] at iteration top, op3b then
+                # rewrites flags[1356] with the live state, and the edge
+                # test (``1356==0 && 1358==1``) fires when a release lands
+                # after the mirror — i.e. the press/release sequence must
+                # straddle the mirror copy, which it does exactly when the
+                # writes happen HERE (op3b sits between the mirror update
+                # and the edge test in every corpus input loop).
+                # The interaction seam emulates the click: when a menu is
+                # armed, the first poll writes the press (ints[800]=
+                # selection, flags[1356]=1), the second poll the release
+                # (flags[1356]=0) — the exact input event sequence a mouse
+                # click produces.  The module's own loop consumes it
+                # unmodified; the writeback bracket computes ints[500]
+                # through the game's own dispatch arithmetic.
+                resolved = None
+                if isinstance(operand, list):
+                    resolved = {}
+                    for tag, val in operand:
+                        if tag == 'vare6':
+                            resolved[val] = vm.flags[val] if 0 <= val < len(vm.flags) else 0
+                        elif tag == 'vare7':
+                            resolved[val] = vm.ints[val] if 0 <= val < len(vm.ints) else 0
+                        elif tag == 'vare8':
+                            resolved[val] = vm.strs[val] if 0 <= val < len(vm.strs) else ''
+                core._rec('mesvm.input-poll',
+                          tuple(_sanitize_param(p) for p in operand) if isinstance(operand, list) else (),
+                          resolved)
+                census['input-poll'] = census.get('input-poll', 0) + 1
+                armed = getattr(self, '_armed_menu', None)
+                if armed is not None:
+                    phase = getattr(self, '_armed_click_phase', 0)
+                    if phase == 0:
+                        # the FIRST poll after arming is the module's
+                        # hotspot-registration op3b — the input loop has
+                        # not started yet and its initialization zeroes
+                        # the mailbox mirrors AFTER registration, so a
+                        # click injected here would be stale before the
+                        # loop's edge detector ever compares it.  The
+                        # original's registration poll is input-quiescent
+                        # (the player has not had a frame to click in);
+                        # mirror that honestly and present the menu now —
+                        # the presentation is a pre-loop event.
+                        sel = self._present_menu(core, armed, default=1)
+                        armed.selection = sel
+                        if not sel:
+                            # zero selection: the cancel shape — no click
+                            # ever arrives.  Lenient headless: disarm and
+                            # leave the loop input-neutral (the original
+                            # spins here forever; the headless model has no
+                            # notion of infinite waiting).
+                            self._armed_menu = None
+                            self._armed_click_phase = 0
+                        else:
+                            self._armed_click_phase = 1
+                    elif phase == 1:
+                        # first in-loop poll: the button press lands —
+                        # ints[800] the clicked ordinal, flags[1356] down.
+                        vm.ints[800] = armed.selection
+                        vm.flags[1356] = 1
+                        self._armed_click_phase = 2
+                        census['menu-click'] = census.get('menu-click', 0) + 1
+                    elif phase == 2:
+                        # second in-loop poll: the release — the edge
+                        # detector (1356==0 && mirror==1) fires in the
+                        # script's own test this iteration.
+                        vm.flags[1356] = 0
+                        self._armed_click_phase = 3
+                    else:
+                        # the click sequence completed; the input state is
+                        # quiescent — disarm so a subsequent menu in the
+                        # same unit arms fresh.
+                        self._armed_menu = None
+                        self._armed_click_phase = 0
                 ip += 1
                 continue
 
@@ -1193,6 +1365,35 @@ class MesVmBackend(ExecutionBackend):
             meta['stop_opcode'] = '%02x' % stop_op
         core._rec('mesvm-unit', (unit,), exit_reason)
         return meta
+
+    # -------------------------------------------------- interaction seam
+    def _present_menu(self, core, ctx, default=1):
+        """The menu-interaction seam: present one menu context and resolve
+        the selection.  Resolution order:
+
+        1. ``core.menu_driver`` — an interactive/scripted driver object
+           with a ``present(context, default)`` method (the interactive
+           player or the validation harness's scripted-divergence driver);
+        2. the scalar steering table ``core.answers['menu-select']`` —
+           the pre-lane headless shape, unchanged.
+
+        Either way the presentation is recorded onto the trace as
+        ``mesvm.menu-present`` — the evidence record of WHAT was shown
+        and WHAT was selected.  Returns the effective 1-based ordinal
+        (0 = no selection/cancel), clamped to the presented range."""
+        # NOTE: EngineCore.__getattr__ synthesizes recording sinks for
+        # missing attributes, so a never-assigned menu_driver would come
+        # back as a callable sink — the driver test must go through
+        # instance __dict__, not getattr.
+        driver = core.__dict__.get('menu_driver')
+        if driver is not None:
+            sel = driver.present(ctx, default)
+        else:
+            sel = core._answer('menu-select', default)
+            ctx.selection = ctx.clamp(sel)
+            sel = ctx.selection
+        core._rec('mesvm.menu-present', tuple(ctx.options), ctx.to_record())
+        return sel
 
     # ------------------------------------------------------------ inspection
     def entry_unit(self):
