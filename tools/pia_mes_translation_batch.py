@@ -71,7 +71,13 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Self-bootstrap: when invoked as ``python3 tools/pia_mes_translation_batch.py``
+# from any cwd, resolve the in-repo piaradish package relative to this file so
+# no PYTHONPATH export is needed.  An externally installed/provided package
+# still wins when the in-repo tree is absent (e.g. embedded use).
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.isdir(os.path.join(_REPO_ROOT, 'piaradish')):
+    sys.path.insert(0, _REPO_ROOT)
 
 from piaradish.mrg import MrgArchive
 from piaradish.mesparse import ParseError, parse_script, text_of
@@ -79,6 +85,10 @@ from piaradish.mesparse import ParseError, parse_script, text_of
 BATCH_FILE_RE = re.compile(r'^batch-(\d{3})\.input\.json$')
 DEFAULT_MAX_ROWS = 250
 DEFAULT_MAX_SOURCE_CHARACTERS = 8000
+
+JP_RE = re.compile('[぀-ヿ㐀-䶿一-鿿＀-￯]')
+PUA_RE = re.compile('[\\ue000-\\uf8ff]')
+INLINE_TOKEN_RE = re.compile(r'\{[^{}]*\}')
 
 NAME_TOKEN = '{name}'
 
@@ -842,17 +852,407 @@ def validate_game(game: str, game_dir: Path, workspace: Path,
     }
 
 
+# ---------------------------------------------------------------------------
+# ingest — Gemini row/id/en batch output -> draft-en.jsonl + merged table
+# ---------------------------------------------------------------------------
+#
+# English-output contract (mirrors the house families, adapted to the pia
+# corpus facts):
+#
+# * ASCII-only text, straight quotes/apostrophes — the reinsertion runtime
+#   has no glyph coverage beyond ASCII English.  Two deliberate exceptions:
+#   ``{name}`` (the protagonist-name interpolation token) and the private-use
+#   game-font glyphs U+E000–U+F8FF, both of which must survive verbatim when
+#   the translation keeps the same rendering beat.
+# * Japanese characters in ``en`` are always a hard rejection (leftover
+#   untranslated text).
+# * No carriage returns or NULs.  Embedded newlines are constrained by the
+#   source row's hard-break count: target breaks must be <= source breaks,
+#   never at either edge.
+# * ``--strict-markup`` additionally requires the ``{name}`` multiset and
+#   the PUA-glyph multiset of each row to match the source exactly.
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def is_ascii(text: str) -> bool:
+    try:
+        text.encode('ascii')
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def token_counts(text: str) -> dict:
+    counts = {}
+    for token in INLINE_TOKEN_RE.findall(text):
+        counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def counter_diff(source_counts: dict, target_counts: dict) -> tuple:
+    missing = {}
+    extra = {}
+    for token, count in source_counts.items():
+        delta = count - target_counts.get(token, 0)
+        if delta > 0:
+            missing[token] = delta
+    for token, count in target_counts.items():
+        delta = count - source_counts.get(token, 0)
+        if delta > 0:
+            extra[token] = delta
+    return missing, extra
+
+
+def format_counts(counts: dict) -> str:
+    return ','.join('%sx%d' % (token, count) if count > 1 else token
+                    for token, count in sorted(counts.items())) or 'none'
+
+
+def validate_output_item(item, source_rows, strict_markup):
+    """Validate one row/id/en output item against the canonical source rows.
+
+    Returns (row_number, source_row, english).  Raises ValueError for hard
+    rejections; markup/pacing findings that are warnings by default are
+    collected into the item's side channel via the returned tuple's source
+    row — callers use check_markup() separately.
+    """
+    if not isinstance(item, dict):
+        raise ValueError('batch item is not an object')
+    try:
+        row_number = int(item.get('row'))
+    except (TypeError, ValueError):
+        raise ValueError('missing or invalid global row number')
+    if not 1 <= row_number <= len(source_rows):
+        raise ValueError('row %r outside source row range 1-%d' % (row_number, len(source_rows)))
+    source = source_rows[row_number - 1]
+    row_id = item.get('id')
+    if row_id != source['id']:
+        raise ValueError('row %d: id mismatch %r != %r' % (row_number, row_id, source['id']))
+    english = item.get('en', item.get('target', ''))
+    if not isinstance(english, str) or not english.strip():
+        raise ValueError('row %d: missing nonempty en field' % row_number)
+    # Check edge breaks before whitespace normalization: the newline budget is
+    # a hard-break count contract, and a trailing/leading hard break is never
+    # legal even though strip() would hide it.
+    if english != english.strip() and english.strip() != english.strip(' \t'):
+        raise ValueError('row %d: newline at an edge of en' % row_number)
+    english = english.strip()
+    if english.startswith('\n') or english.endswith('\n'):
+        raise ValueError('row %d: newline at an edge of en' % row_number)
+    if '\r' in english or '\x00' in english:
+        raise ValueError('row %d: carriage-return/NUL in en' % row_number)
+    if english.startswith('\n') or english.endswith('\n'):
+        raise ValueError('row %d: newline at an edge of en' % row_number)
+    if english.count('\n') > source['jp'].count('\n'):
+        raise ValueError('row %d: more embedded newlines (%d) than the source row (%d)'
+                         % (row_number, english.count('\n'), source['jp'].count('\n')))
+    if JP_RE.search(english):
+        raise ValueError('row %d: Japanese characters remain in en' % row_number)
+    stripped = INLINE_TOKEN_RE.sub('', PUA_RE.sub('', english))
+    if not is_ascii(stripped):
+        raise ValueError('row %d: non-ASCII text outside {name}/PUA glyph exceptions' % row_number)
+    # Optional validation context the batch inputs carry — if the producer
+    # echoes them they must match, so cross-batch row shuffling is caught.
+    for key in ('jp', 'speaker', 'kind'):
+        if key in item and item.get(key) != source.get(key, ''):
+            raise ValueError('row %d: %s mismatch' % (row_number, key))
+    return row_number, source, english
+
+
+def check_markup(source_jp: str, english: str) -> list:
+    """Return markup/pacing warnings for one row (empty when clean).
+
+    Checks the {name} token multiset, the PUA glyph multiset, and stray
+    brace shapes in the target.
+    """
+    warnings = []
+    missing, extra = counter_diff(token_counts(source_jp), token_counts(english))
+    if missing or extra:
+        warnings.append('name-token missing %s; extra %s'
+                        % (format_counts(missing), format_counts(extra)))
+    src_pua = {}
+    for ch in source_jp:
+        if PUA_RE.match(ch):
+            src_pua[ch] = src_pua.get(ch, 0) + 1
+    tgt_pua = {}
+    for ch in english:
+        if PUA_RE.match(ch):
+            tgt_pua[ch] = tgt_pua.get(ch, 0) + 1
+    pmissing, pextra = counter_diff(src_pua, tgt_pua)
+    if pmissing or pextra:
+        fmt = lambda d: ','.join('U+%04Xx%d' % (ord(c), n) for c, n in sorted(d.items())) or 'none'
+        warnings.append('pua-glyph missing %s; extra %s' % (fmt(pmissing), fmt(pextra)))
+    if english.count('{') != english.count('}'):
+        warnings.append('unbalanced braces in en')
+    return warnings
+
+
+def source_metadata(source: dict) -> dict:
+    record = {}
+    for key in ('id', 'game', 'script', 'kind', 'byte_offset', 'seq', 'speaker',
+                'speaker_label', 'voice', 'jp', 'month', 'day', 'slot',
+                'event_index', 'day_index', 'section', 'variant', 'line_index'):
+        if key in source and source[key] != '':
+            record[key] = source[key]
+    return record
+
+
+def atomic_write_jsonl(path: Path, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    write_jsonl(tmp, rows)
+    os.replace(tmp, path)
+
+
+def write_csv(work: Path, rows) -> None:
+    import csv as csvmod
+    fields = ['row', 'id', 'game', 'script', 'kind', 'speaker', 'jp', 'machine', 'target', 'autofill']
+    with (work / 'translation.csv').open('w', encoding='utf-8-sig', newline='') as fp:
+        writer = csvmod.DictWriter(fp, fieldnames=fields, extrasaction='ignore')
+        writer.writeheader()
+        for row in rows:
+            out = dict(row)
+            for key in fields:
+                out.setdefault(key, '')
+            writer.writerow(out)
+
+
+def save_merged(work: Path, source_rows) -> list:
+    """Merge draft rows onto the canonical source order.
+
+    Draft keys win for translation text; every source row appears exactly
+    once, untranslated rows carry empty machine/target fields.
+    """
+    draft_by_id = {}
+    for row in read_jsonl(work / 'draft-en.jsonl'):
+        draft_by_id[row['id']] = row
+    merged = []
+    for source in source_rows:
+        record = dict(source)
+        draft = draft_by_id.get(source['id'], {})
+        record['machine'] = draft.get('machine', draft.get('target', ''))
+        record['target'] = draft.get('target', '')
+        if draft.get('autofill'):
+            record['autofill'] = True
+            record['autofill_donor_row'] = draft.get('autofill_donor_row', 0)
+        merged.append(record)
+    atomic_write_jsonl(work / 'merged-en.jsonl', merged)
+    return merged
+
+
+def ingest_game(game: str, workspace: Path, batch_path: Path,
+                overwrite: bool = False, strict_markup: bool = False,
+                autofill: bool = True) -> dict:
+    """Ingest one Gemini batch output into ``draft-en.jsonl``.
+
+    Input shape follows the house row/id/en contract: either the batch-input
+    wrapper object (``{game, batch, rows: [...]}``) with ``en`` filled per
+    row, or a bare JSON array of row objects.  Rows are validated against the
+    canonical source order by global row number and stable id.  Exact-source
+    duplicates are autofilled from the first explicit donor row by default,
+    matching the established house workflow; divergent short-response
+    duplicates still need collision review before release.
+    """
+    ws = workspace / game
+    source_rows = read_jsonl(ws / 'source-ja.jsonl')
+    if not source_rows:
+        raise ValueError('no extracted source rows found at %s' % (ws / 'source-ja.jsonl'))
+    payload = json.loads(batch_path.read_text(encoding='utf-8'))
+    if isinstance(payload, dict) and isinstance(payload.get('rows'), list):
+        payload = payload['rows']
+    if not isinstance(payload, list):
+        raise ValueError('batch output must be a JSON array of row objects')
+
+    errors = []
+    markup_warnings = []
+    entries = []
+    seen_rows = set()
+    seen_ids = set()
+    for index, item in enumerate(payload, 1):
+        try:
+            row_number, source, english = validate_output_item(item, source_rows, strict_markup)
+            if row_number in seen_rows or source['id'] in seen_ids:
+                raise ValueError('row %d: duplicate row/id in batch output' % row_number)
+            seen_rows.add(row_number)
+            seen_ids.add(source['id'])
+            warnings = check_markup(source['jp'], english)
+            for warning in warnings:
+                markup_warnings.append('row %d: %s' % (row_number, warning))
+            entries.append({'row': row_number, 'id': source['id'], 'en': english, 'source': source})
+        except (TypeError, ValueError) as exc:
+            errors.append('entry %d: %s' % (index, exc))
+    if strict_markup and markup_warnings:
+        errors.extend('strict markup: ' + warning for warning in markup_warnings)
+    if errors:
+        raise ValueError('batch output validation failed:\n' + '\n'.join(errors[:80]))
+
+    draft_path = ws / 'draft-en.jsonl'
+    existing_rows = read_jsonl(draft_path) if draft_path.exists() else []
+    source_ids = {row['id'] for row in source_rows}
+    unknown_existing = [row.get('id') for row in existing_rows if row.get('id') not in source_ids]
+    if unknown_existing:
+        raise ValueError('draft-en.jsonl contains %d rows with unknown source ids' % len(unknown_existing))
+    draft_by_id = {row['id']: dict(row) for row in existing_rows}
+
+    conflicts = []
+    for entry in entries:
+        existing = draft_by_id.get(entry['id'], {})
+        existing_text = existing.get('machine') or existing.get('target') or ''
+        if existing_text and existing_text != entry['en'] and not overwrite and not existing.get('autofill'):
+            conflicts.append(entry['id'])
+    if conflicts:
+        raise ValueError('%d batch rows conflict with existing draft rows; pass --overwrite to replace them'
+                         % len(conflicts))
+
+    for entry in entries:
+        record = dict(draft_by_id.get(entry['id'], {}))
+        record.update(source_metadata(entry['source']))
+        record['machine'] = entry['en']
+        record['batch_row'] = entry['row']
+        record.pop('autofill', None)
+        record.pop('autofill_donor_row', None)
+        draft_by_id[entry['id']] = record
+
+    if autofill:
+        def is_explicit(record):
+            return bool((record.get('machine') or record.get('target')) and not record.get('autofill'))
+
+        donors = {}
+        explicit_ids = set()
+        for row_index, source in enumerate(source_rows, 1):
+            record = draft_by_id.get(source['id'])
+            if record is None or not is_explicit(record):
+                continue
+            explicit_ids.add(source['id'])
+            if source['jp'] not in donors:
+                donors[source['jp']] = (row_index, record.get('machine') or record.get('target'))
+
+        for row_index, source in enumerate(source_rows, 1):
+            row_id = source['id']
+            if row_id in explicit_ids:
+                continue
+            donor = donors.get(source['jp'])
+            if donor is None:
+                if draft_by_id.get(row_id, {}).get('autofill'):
+                    draft_by_id.pop(row_id)
+                continue
+            donor_row, donor_text = donor
+            record = dict(draft_by_id.get(row_id, {}))
+            record.update(source_metadata(source))
+            record['machine'] = donor_text
+            record['autofill'] = True
+            record['autofill_donor_row'] = donor_row
+            record.pop('batch_row', None)
+            draft_by_id[row_id] = record
+
+    ordered_drafts = [draft_by_id[row['id']] for row in source_rows if row['id'] in draft_by_id]
+    atomic_write_jsonl(draft_path, ordered_drafts)
+    merged = save_merged(ws, source_rows)
+    write_csv(ws, merged)
+
+    output_dir = ws / 'batch-output'
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_copy = output_dir / batch_path.name
+    import shutil as _shutil
+    try:
+        needs_copy = batch_path.resolve() != output_copy.resolve()
+    except OSError:
+        needs_copy = True
+    if needs_copy:
+        _shutil.copy2(batch_path, output_copy)
+
+    explicit_count = sum(1 for row in ordered_drafts
+                         if (row.get('machine') or row.get('target')) and not row.get('autofill'))
+    autofill_count = sum(1 for row in ordered_drafts
+                         if row.get('autofill') and (row.get('machine') or row.get('target')))
+    translated = sum(1 for row in ordered_drafts if row.get('machine') or row.get('target'))
+
+    summary_path = ws / 'production-summary.json'
+    summary = {}
+    if summary_path.exists():
+        try:
+            summary = json.loads(summary_path.read_text(encoding='utf-8'))
+        except json.JSONDecodeError:
+            summary = {}
+    summary.update({
+        'format': summary.get('format', 'pia-mes-production-summary-v1'),
+        'game': game,
+        'rows': len(source_rows),
+        'machine_rows': translated,
+        'explicit_machine_rows': explicit_count,
+        'autofill_rows': autofill_count,
+        'duplicate_autofill_enabled': autofill,
+        'translation_status': 'machine-draft-complete' if translated == len(source_rows) else 'machine-draft-in-progress',
+        'last_batch_output': 'batch-output/' + batch_path.name,
+        'last_ingest_utc': utc_now(),
+    })
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n',
+                            encoding='utf-8', newline='\n')
+
+    return {
+        'game': game,
+        'ingested': len(entries),
+        'machine_rows': translated,
+        'explicit_machine_rows': explicit_count,
+        'autofill_rows': autofill_count,
+        'rows': len(source_rows),
+        'merged_rows': len(merged),
+        'output_copy': str(output_copy),
+        'markup_warnings': markup_warnings,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('extract', 'validate'))
-    parser.add_argument('games', nargs='+', choices=sorted(GAMES))
-    parser.add_argument('--game-sources', default='/mnt/d/Devin/game-sources/extracted',
-                        help='extracted game trees root')
-    parser.add_argument('--workspace', default='/mnt/d/Devin/game-sources/translation-workspaces/piaradish',
-                        help='translation workspace root')
-    parser.add_argument('--max-rows', type=int, default=DEFAULT_MAX_ROWS)
-    parser.add_argument('--max-chars', type=int, default=DEFAULT_MAX_SOURCE_CHARACTERS)
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    def add_common(subparser, game_dir_needed=True):
+        subparser.add_argument('games', nargs='+', choices=sorted(GAMES))
+        if game_dir_needed:
+            subparser.add_argument('--game-sources', default='/mnt/d/Devin/game-sources/extracted',
+                                   help='extracted game trees root')
+        subparser.add_argument('--workspace', default='/mnt/d/Devin/game-sources/translation-workspaces/piaradish',
+                               help='translation workspace root')
+        subparser.add_argument('--max-rows', type=int, default=DEFAULT_MAX_ROWS)
+        subparser.add_argument('--max-chars', type=int, default=DEFAULT_MAX_SOURCE_CHARACTERS)
+
+    p_extract = sub.add_parser('extract', help='extract rows and write batch inputs')
+    add_common(p_extract)
+    p_validate = sub.add_parser('validate', help='validate extracted workspaces')
+    add_common(p_validate)
+
+    p_ingest = sub.add_parser('ingest', help='ingest one Gemini row/id/en batch output')
+    p_ingest.add_argument('game', choices=sorted(GAMES))
+    p_ingest.add_argument('batch_json', type=Path)
+    p_ingest.add_argument('--workspace', default='/mnt/d/Devin/game-sources/translation-workspaces/piaradish',
+                          help='translation workspace root')
+    p_ingest.add_argument('--overwrite', action='store_true',
+                          help='replace conflicting existing machine-draft rows')
+    p_ingest.add_argument('--strict-markup', action='store_true',
+                          help='reject output when {name}/PUA-glyph multisets differ')
+    p_ingest.add_argument('--no-autofill', action='store_true',
+                          help='do not propagate exact-source donor translations to duplicate rows')
+
     args = parser.parse_args(argv)
+
+    if args.command == 'ingest':
+        workspace = Path(args.workspace)
+        try:
+            result = ingest_game(args.game, workspace, args.batch_json,
+                                 args.overwrite, args.strict_markup, not args.no_autofill)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print('ingest failed: %s' % exc, file=sys.stderr)
+            return 1
+        print('%s: ingested=%d machine_rows=%d/%d explicit=%d autofill=%d copy=%s'
+              % (result['game'], result['ingested'], result['machine_rows'], result['rows'],
+                 result['explicit_machine_rows'], result['autofill_rows'], result['output_copy']))
+        for warning in result['markup_warnings'][:20]:
+            print('  markup warning:', warning)
+        if len(result['markup_warnings']) > 20:
+            print('  markup warnings: %d more' % (len(result['markup_warnings']) - 20))
+        return 0
 
     game_sources = Path(args.game_sources)
     workspace = Path(args.workspace)
