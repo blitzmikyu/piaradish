@@ -338,5 +338,71 @@ class VoicePackTests(unittest.TestCase):
         self.assertEqual(fired, [key])
 
 
+class VoiceTakeTests(unittest.TestCase):
+    """Whole-take playback semantics (piaradish-pack voice 0.2.0): the PC-FX
+    phone conversation tapes play fire-and-continue — text advances freely,
+    per-line directives during a playing take are suppressed, a new take
+    supersedes the playing one."""
+
+    def _sink(self):
+        from piaradish.voiceplay import PackVoiceSink
+        pack = TranslationPack({'game': 'pia1', 'version': '0.2.0-pcfx-voice'})
+        pack.voice_blobs['takeconv0'] = b'OggS' + b'\x00' * 100
+        pack.voice_blobs['line1'] = b'OggS' + b'\x00' * 100
+        return PackVoiceSink(pack, enabled=False)
+
+    def test_take_directive_logged_as_take(self):
+        sink = self._sink()
+        sink({'clip': 'takeconv0', 'mode': 'take'}, 'mes:chrcall0.mec:offdf0-t')
+        self.assertEqual(sink.played[-1],
+                         ('takeconv0', 'mes:chrcall0.mec:offdf0-t', 'take'))
+
+    def test_perline_suppressed_during_take(self):
+        # a playing take suppresses subsequent per-line directives — the take
+        # already carries the whole conversation's audio
+        sink = self._sink()
+        sink._take_active = True
+
+        class FakeChannel:
+            def get_busy(self):
+                return True
+        sink._channel = FakeChannel()
+        sink({'clip': 'line1'}, 'mes:chrcall0.mec:off10f2-t')
+        self.assertEqual(sink.played[-1],
+                         ('line1', 'mes:chrcall0.mec:off10f2-t', 'suppressed-by-take'))
+
+    def test_new_take_supersedes_playing_take(self):
+        # advancing into the next conversation restarts the tape — the new
+        # take directive is NOT suppressed
+        sink = self._sink()
+        sink._take_active = True
+
+        class FakeChannel:
+            def get_busy(self):
+                return True
+        sink._channel = FakeChannel()
+        sink({'clip': 'takeconv0', 'mode': 'take'}, 'mes:chrcall0.mec:off1943-t')
+        self.assertEqual(sink.played[-1],
+                         ('takeconv0', 'mes:chrcall0.mec:off1943-t', 'take'))
+
+    def test_perline_plays_after_take_completed(self):
+        # natural completion: channel no longer busy — per-line voice plays
+        sink = self._sink()
+        sink._take_active = True
+
+        class FakeChannel:
+            def get_busy(self):
+                return False
+        sink._channel = FakeChannel()
+        sink({'clip': 'line1'}, 'mes:call03.mec:off38b-t')
+        self.assertEqual(sink.played[-1], ('line1', 'mes:call03.mec:off38b-t', 'line'))
+
+    def test_stop_clears_take_state(self):
+        sink = self._sink()
+        sink._take_active = True
+        sink.stop()
+        self.assertFalse(sink._take_active)
+
+
 if __name__ == '__main__':
     unittest.main()

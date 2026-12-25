@@ -42,7 +42,8 @@ class PackVoiceSink:
         os.makedirs(cache_dir, exist_ok=True)
         self._channel = None
         self._last_clip = None
-        self.played = []  # audit log: (clip, key) playback order
+        self._take_active = False
+        self.played = []  # audit log: (clip, key, kind) playback order
 
     # ---------------------------------------------------------- transcode
     def wav_for(self, clip):
@@ -65,10 +66,32 @@ class PackVoiceSink:
 
     # ---------------------------------------------------------- sink api
     def __call__(self, entry, key):
-        """Presenter voice_sink hook: play the entry's clip, interrupting
-        any currently-playing voice line."""
+        """Presenter voice_sink hook: play the entry's clip.
+
+        Playback policy (piaradish-pack voice semantics):
+
+        * per-line entries (no ``mode``): interrupt the currently-playing
+          per-line voice — standard VN behavior, voice lines never overlap.
+        * whole-take entries (``mode == 'take'``): the PC-FX phone-call
+          semantic — the take is the entire conversation's tape.  Playback
+          is fire-and-continue: text advances freely while the take streams.
+          While a take is playing, per-line directives are SUPPRESSED (the
+          take already carries their audio — playing them would double-voice
+          the conversation); a new take directive supersedes the playing
+          take (the player advanced into the next phone call — matches the
+          original, where entering a new conversation restarts the tape).
+          Natural completion ends playback; nothing re-fires.
+        """
         clip = entry.get('clip')
-        self.played.append((clip, key))
+        is_take = entry.get('mode') == 'take'
+        # take-suppression decision is recorded in the audit log too — the
+        # validation evidence needs the would-have-played directive stream.
+        take_playing = (self._take_active and self._channel is not None
+                        and self._channel.get_busy())
+        if take_playing and not is_take:
+            self.played.append((clip, key, 'suppressed-by-take'))
+            return
+        self.played.append((clip, key, 'take' if is_take else 'line'))
         if not self.enabled:
             return
         wav = self.wav_for(clip)
@@ -81,6 +104,7 @@ class PackVoiceSink:
                 self._channel.stop()
             self._channel = sound.play()
             self._last_clip = clip
+            self._take_active = is_take
         except Exception:
             # audio failure must never break gameplay — validation harness
             # environment often has no audio device at all
@@ -89,3 +113,4 @@ class PackVoiceSink:
     def stop(self):
         if self._channel is not None and self._channel.get_busy():
             self._channel.stop()
+        self._take_active = False
