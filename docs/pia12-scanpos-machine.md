@@ -191,10 +191,11 @@ transcripts) reproduces exactly.
 * Unit tests: 292/292 green. The contract-arithmetic tests now select the
   contract mechanism explicitly (it remains a supported mode).
 * Corpus gate: **401/401 scripts execute to clean end-op under BOTH
-  models** (legacy 434s, scan_machine 441s on the mid-lane binary; the
-  final-binary confirmation run is noted in the evidence README). The scan
-  machine executes more of each script — loops re-iterate, every cascade
-  alternative evaluates — yet no script escapes termination discipline.
+  models** — legacy direct-execution 434s, scan_machine 518s on the final
+  committed binary. The scan machine executes more of each script (loops
+  re-iterate, every cascade alternative evaluates in order) yet no script
+  escapes termination discipline — zero failure-class stops, zero
+  max-ops truncations.
 
 ## 4. Honest residuals
 
