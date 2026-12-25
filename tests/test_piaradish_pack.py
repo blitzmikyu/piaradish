@@ -269,5 +269,74 @@ class SmartadvPackTests(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
 
 
+class VoicePackTests(unittest.TestCase):
+    """The voice overlay extension: voice.jsonl + voice/<clip>.opus members
+    keying audio to display-line emission keys."""
+
+    def _voice_pack(self):
+        pack = TranslationPack({'game': 'pia1', 'version': '0.1.0-pcfx-voice'})
+        pack.voice['mes:call03.mec:off38b-t'] = {
+            'clip': 'v026_c96308', 'vidx': 26, 'lba': 96308,
+            'byte_len': 20000, 'dur': 5.287,
+        }
+        pack.voice_blobs['v026_c96308'] = b'OggS' + b'\x00' * 100
+        return pack
+
+    def test_zip_roundtrip_voice(self):
+        import tempfile, os
+        pack = self._voice_pack()
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, 'x.piapack')
+            pack.save(p)
+            back = TranslationPack.load(p)
+        ent = back.voice_entry('mes:call03.mec:off38b-t')
+        self.assertIsNotNone(ent)
+        self.assertEqual(ent['clip'], 'v026_c96308')
+        self.assertEqual(ent['vidx'], 26)
+        self.assertEqual(ent['dur'], 5.287)
+        blob = back.voice_opus('v026_c96308')
+        self.assertIsNotNone(blob)
+        self.assertTrue(blob.startswith(b'OggS'))
+
+    def test_dir_roundtrip_voice(self):
+        import tempfile, os, json as js
+        pack = self._voice_pack()
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, 'voice'))
+            with open(os.path.join(td, 'manifest.json'), 'w') as f:
+                js.dump({'format': PACK_FORMAT, 'game': 'pia1'}, f)
+            with open(os.path.join(td, 'lines.jsonl'), 'w') as f:
+                f.write('')
+            with open(os.path.join(td, 'voice.jsonl'), 'w') as f:
+                f.write(js.dumps({'key': 'mes:k:off1-t', 'clip': 'c1', 'vidx': 1}) + '\n')
+            with open(os.path.join(td, 'voice', 'c1.opus'), 'wb') as f:
+                f.write(b'OggS-payload')
+            back = TranslationPack.load(td)
+        self.assertEqual(back.voice_entry('mes:k:off1-t')['clip'], 'c1')
+        self.assertEqual(back.voice_opus('c1'), b'OggS-payload')
+
+    def test_voice_absent_without_pack_member(self):
+        pack = TranslationPack({'game': 'pia1'})
+        self.assertIsNone(pack.voice_entry('mes:x:off1-t'))
+        self.assertIsNone(pack.voice_opus('nope'))
+
+    def test_presenter_voice_directive(self):
+        # the presenter fires voice directives at keyed line emission
+        from piaradish.presenter import Presenter
+        pack = self._voice_pack()
+        tr = pack.resolver()
+        pres = Presenter(None, game_root=None, text_resolver=tr)
+        fired = []
+        pres.voice_sink = lambda entry, key: fired.append(key)
+        key = 'mes:call03.mec:off38b-t'
+        pres.feed('PiaSystem.message', ('jp text', -1), ret={'key': key})
+        pres.feed('PiaSystem.message', ('unkeyed', -1), ret={'key': 'mes:other:off9-t'})
+        pres.feed('PiaSystem.message', ('nokey', -1))
+        self.assertEqual(len(pres.voice_log), 1)
+        self.assertEqual(pres.voice_log[0]['key'], key)
+        self.assertEqual(pres.voice_log[0]['clip'], 'v026_c96308')
+        self.assertEqual(fired, [key])
+
+
 if __name__ == '__main__':
     unittest.main()

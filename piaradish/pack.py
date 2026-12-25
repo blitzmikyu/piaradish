@@ -112,6 +112,9 @@ class TranslationPack:
         self.line_ids = {}     # emission key -> extraction row id (audit)
         self.choices = {}      # emission key -> (slot, english)
         self.choice_ids = {}
+        self.voice = {}        # emission key -> voice entry dict (clip, vidx, ...)
+        self.voice_blobs = {}  # clip member name -> compressed bytes (zip load)
+        self._voice_zip = None  # lazy member access for zip-backed packs
         self.speakers = dict(self.manifest.get('speakers') or {})
         self.pua_policy = self.manifest.get('pua_policy', 'keep')
         self.pua_map = {}
@@ -138,6 +141,33 @@ class TranslationPack:
     def speaker_name(self, speaker):
         return self.speakers.get(speaker)
 
+    def voice_entry(self, key):
+        """Voice entry for a display-line emission key, or None.
+
+        The voice overlay is keyed on the same emission keys as text: the
+        pia1 PC scripts are unvoiced, so the runtime never carries voice ids
+        for them — the PC-FX voice pack binds audio to the line emission
+        itself.  Entry shape::
+
+            {"clip": "v083_c92226",       voice/<clip>.opus member name
+             "vidx": 83,                   PC-FX voice-table index (audit)
+             "lba": 92226, "byte_len": …,  disc provenance (audit)
+             "alts": [{"clip": …, …}],     alternative takes (multi-vidx rows)
+             "dur": 3.46}                  decoded duration seconds
+        """
+        return self.voice.get(key)
+
+    def voice_opus(self, clip):
+        """Compressed opus bytes for a voice clip member, or None."""
+        if clip in self.voice_blobs:
+            return self.voice_blobs[clip]
+        if self._voice_zip is not None:
+            try:
+                return self._voice_zip.read('voice/%s.opus' % clip)
+            except KeyError:
+                return None
+        return None
+
     # ------------------------------------------------------------ io
     @classmethod
     def load(cls, path):
@@ -152,6 +182,14 @@ class TranslationPack:
             ch = path / 'choices.jsonl'
             if ch.exists():
                 _read_choices(pack, ch.read_text(encoding='utf-8'))
+            vo = path / 'voice.jsonl'
+            if vo.exists():
+                _read_voice(pack, vo.read_text(encoding='utf-8'))
+            vdir = path / 'voice'
+            if vdir.is_dir():
+                for vp in vdir.iterdir():
+                    if vp.suffix == '.opus':
+                        pack.voice_blobs[vp.stem] = vp.read_bytes()
             return pack
         with zipfile.ZipFile(str(path)) as zf:
             manifest = json.loads(zf.read('manifest.json').decode('utf-8'))
@@ -159,6 +197,11 @@ class TranslationPack:
             _read_lines(pack, zf.read('lines.jsonl').decode('utf-8'))
             if 'choices.jsonl' in zf.namelist():
                 _read_choices(pack, zf.read('choices.jsonl').decode('utf-8'))
+            if 'voice.jsonl' in zf.namelist():
+                _read_voice(pack, zf.read('voice.jsonl').decode('utf-8'))
+            # audio payload stays in the zip; members decode lazily through
+            # voice_opus() so text-only consumers never pay the memory cost
+            pack._voice_zip = zipfile.ZipFile(str(path))
         return pack
 
     def save(self, path):
@@ -188,6 +231,18 @@ class TranslationPack:
                     entry['id'] = self.choice_ids[key]
                 choices.append(json.dumps(entry, ensure_ascii=False, separators=(',', ':')))
             zf.writestr('choices.jsonl', '\n'.join(choices) + ('\n' if choices else ''))
+            if self.voice:
+                voice = []
+                for key in sorted(self.voice):
+                    ent = dict(self.voice[key])
+                    ent['key'] = key
+                    voice.append(json.dumps(ent, ensure_ascii=False, separators=(',', ':')))
+                zf.writestr('voice.jsonl', '\n'.join(voice) + '\n')
+                for clip in sorted(self.voice_blobs):
+                    # opus is already compressed; store it uncompressed in the zip
+                    zi = zipfile.ZipInfo('voice/%s.opus' % clip)
+                    zi.compress_type = zipfile.ZIP_STORED
+                    zf.writestr(zi, self.voice_blobs[clip])
         return path
 
     def resolver(self, player_name='Player'):
@@ -218,6 +273,16 @@ def _read_choices(pack, text):
         pack.choices[entry['key']] = (int(entry.get('slot', 0)), entry.get('en', ''))
         if entry.get('id'):
             pack.choice_ids[entry['key']] = entry['id']
+
+
+def _read_voice(pack, text):
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        entry = json.loads(line)
+        key = entry.pop('key')
+        pack.voice[key] = entry
 
 
 def hash_file(path):

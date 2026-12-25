@@ -134,6 +134,7 @@ def run_capture(game_root, outdir, start=None, max_scenes=4, max_captures=24,
     if pack is not None:
         resolver = pack.resolver(player_name=player_name)
     textlog = []
+    voicelog = []
 
     def display_text(text):
         return resolver.render_text(text) if resolver is not None else text
@@ -161,8 +162,23 @@ def run_capture(game_root, outdir, start=None, max_scenes=4, max_captures=24,
                 if rec['args'] and isinstance(rec['args'][0], str):
                     shown = display_text(rec['args'][0])
                     lines.append(shown)
+                    # the pack voice-overlay seam: a voice-carrying pack
+                    # binds clip playback to the line emission key.  The
+                    # harness records the directive as evidence (the visual
+                    # lane is headless — no audio device); interactive
+                    # playback belongs to the player's PackVoiceSink.
+                    voice_clip = None
+                    if pack is not None:
+                        vent = pack.voice_entry((rec.get('ret') or {}).get('key'))
+                        if vent is not None:
+                            voice_clip = vent.get('clip')
+                            voicelog.append({'key': (rec.get('ret') or {}).get('key'),
+                                             'clip': voice_clip,
+                                             'vidx': vent.get('vidx'),
+                                             'dur': vent.get('dur')})
                     textlog.append({'key': (rec.get('ret') or {}).get('key'),
                                     'text': shown,
+                                    'voice': voice_clip,
                                     'substituted': bool(pack is not None and
                                                         (rec.get('ret') or {}).get('key') in (pack.lines if pack else {}))})
                     if len(lines) > 3:
@@ -200,6 +216,8 @@ def run_capture(game_root, outdir, start=None, max_scenes=4, max_captures=24,
         'capture_count': len(captures),
         'transitions': interp.transition_log[:20],
         'text_log': textlog,
+        'voice_log': voicelog,
+        'voiced_lines': len(voicelog),
         'substituted_lines': sum(1 for t in textlog if t['substituted']),
         'elapsed_sec': round(time.time() - t0, 2),
     }

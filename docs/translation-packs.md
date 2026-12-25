@@ -168,3 +168,57 @@ NOT cover:
 of the boot chains, compositor captures with substituted text, per-key
 substitution logs.  22 unit tests in `tests/test_piaradish_pack.py` pin
 the mechanism game-data-free.
+
+## Voice overlay extension (piaradish-pack-v1 voice members)
+
+2026-12-25 — the pia1 PC-FX voice pack lane.  Voice is a second payload
+class beyond text: the same zip carries two additional members.
+
+`voice.jsonl` — one entry per voiced display line, keyed on the SAME
+emission keys as text:
+
+    {"key":"mes:call03.mec:off38b-t","clip":"v026_c96308","vidx":26,"lba":96308,"byte_len":21162,"dur":5.287}
+
+`voice/<clip>.opus` — the audio payload, opus/48kHz mono (libopus 24k
+VBR), zip-STORED (already compressed).  Clip member names carry their
+disc provenance: `v<vidx>_c<scsi_lba>`.
+
+Semantics:
+
+* The binding is **pack-keyed, not script-keyed**: the pia1 PC scripts
+  are unvoiced, so the mesvm never carries voice ids for them — the pack
+  binds audio to the line emission itself.  The presenter resolves the
+  binding at `message` emission time (ret-context key lookup), records a
+  directive in `voice_log`, and forwards it to the interactive
+  `voice_sink` hook (`piaradish/voiceplay.py:PackVoiceSink` — ffmpeg
+  transcode to wav cache + pygame playback, interrupt-on-new-line policy
+  matching the original channel replacement).
+* `vidx`/`lba`/`byte_len`/`dur` are provenance/audit metadata; the
+  runtime only needs `clip`.
+* Multi-take rows carry `alts`: alternative PC-FX table positions for
+  the same line (the PC-FX port re-recorded some lines across
+  scenario-variant script blocks).  The primary clip is the first
+  positioned alternative; runtime plays primary only.  Whether
+  alternatives differ audibly is unvalidated — they are preserved for
+  the QA lane, not shipped as selective content.
+* Voice entries exist only for rows whose PC-FX table position is known:
+  256/308 keymap rows in the 0.1.0 pack.  The 32 rows in the vidx 127-164
+  hole (phone-conversation continuous takes) have no per-line positions —
+  see the phone-semantics note below — and the 20 unmatched rows are
+  PC-text variants of the same material.
+* A voice-carrying pack is still a valid text pack: the members are
+  additive, text-only consumers ignore them, and a pack may carry voice
+  with zero translated lines (the 0.1.0 PC-FX pack is exactly that —
+  Japanese text passes through, voice overlays).
+
+Consumption:
+
+    pack = TranslationPack.load('pia1-pcfx-voice-0.1.0.piapack')
+    backend.pack = pack                     # mesvm emission keys ride the backend
+    pres = Presenter(resolver, game_root, text_resolver=pack.resolver())
+    pres.voice_sink = PackVoiceSink(pack)   # interactive audio (ffmpeg+pygame)
+    # headless validation needs no sink: pres.voice_log is the directive evidence
+
+Evidence: `evidence/pia1-voice-pack-0001/` — the decode root-cause, the
+e2e directive capture over the phone-call units, the payload decode
+census, and the pack build report.

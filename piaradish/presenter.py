@@ -122,6 +122,12 @@ class Presenter:
         self.text_resolver = text_resolver
         self.backlog = []  # suite affordance: ring of shown pages
         self.textwin = TextWindow()
+        # pack-keyed voice overlay (piaradish-pack-v1 voice extension):
+        # directives recorded here at line emission; the interactive layer
+        # owns actual audio output.  Each directive: the emission key, the
+        # pack voice entry, and the opus bytes accessor stays pack-side.
+        self.voice_log = []
+        self.voice_sink = None  # callable(entry, key) -> None, interactive playback hook
 
     # ---------------------------------------------------------- event feed
     def _message_text(self, text, ret=None):
@@ -198,6 +204,7 @@ class Presenter:
         elif base == 'message':
             if a and isinstance(a[0], str):
                 self.text.append(self._message_text(a[0], ret=ret))
+            self._voice_at_emission(ret)
         elif base == 'hitret':
             # page boundary
             if self.text:
@@ -209,6 +216,34 @@ class Presenter:
             self.text = []
         elif base in ('playMusic', 'stopMusic', 'playSE', 'stopSE', 'playEnvSE', 'stopEnvSE'):
             self.audio_log.append({'op': base, 'args': list(a)})
+
+    def _voice_at_emission(self, ret):
+        """Pack-keyed voice overlay resolution at a display-line emission.
+
+        The pia1 mesvm backend tags every message emission with its emission
+        key in the ret-context; a voice-carrying pack binds clip playback to
+        that key.  The directive is recorded in voice_log (validation
+        evidence) and forwarded to the voice_sink hook (interactive audio).
+        Fires at most once per line: continuation fragments carry their own
+        keys but voice entries key only line starts, so no guard is needed
+        beyond the key lookup itself."""
+        if not isinstance(ret, dict):
+            return
+        key = ret.get('key')
+        if not key:
+            return
+        tr = self.text_resolver
+        pack = getattr(tr, 'pack', None) if tr is not None else None
+        if pack is None:
+            return
+        entry = pack.voice_entry(key)
+        if entry is None:
+            return
+        directive = {'key': key, 'clip': entry.get('clip'), 'vidx': entry.get('vidx'),
+                     'dur': entry.get('dur')}
+        self.voice_log.append(directive)
+        if self.voice_sink is not None:
+            self.voice_sink(entry, key)
 
     def _begin_visual_change(self):
         """Before mutating layers, snapshot the pre-change visual base once
