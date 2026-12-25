@@ -156,6 +156,11 @@ class WritebackArithmeticTests(unittest.TestCase):
     def _backend_with_captions(self, captions, form, ints1001=-1):
         core = EngineCore()
         backend = MesVmBackend(None, core)
+        # these tests pin the contract-injection arithmetic itself; the
+        # scan-position machine default is the click path (which requires
+        # the real module archive to complete), so select the contract
+        # mechanism explicitly.
+        backend.menu_emulation = 'contract'
         for i, cap in enumerate(captions):
             backend.vm.strs[10 + i] = cap
         backend.vm.ints[1000] = form

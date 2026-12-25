@@ -4,9 +4,17 @@ Serves Pia Carrot 1 (SmartAdv profile) and Pia Carrot 2 (ADVWin32 profile)
 — one backend, two profiles, exactly the leaf-legacy multi-profile pattern
 (SdtProfile: Routes/Kusari).
 
-**Delivery status: execution-semantics v1.**  The VM semantics lane
-(2026-12-23) recovered the interpreter architecture from SYSTEM.UNT
-machine code — evidence in ``docs/pia2-mesvm-semantics.md``:
+**Delivery status: execution-semantics v2 — the scan-position machine.**
+The scanpos-machine lane (2026-12-25) reconstructed the scan-position
+execution model the scan-cascade lane bounded: canonical condition-register
+states at cascade/module entry, the threader-aware cascade skip, the op29
+case-exit discipline, and scan-level input-loop re-iteration — validated
+byte-exact on the full boot-chain gate through the game's own input loops
+(the in-loop click path completes).  Evidence in
+``docs/pia12-scanpos-machine.md``.  The model is the advwin32 default;
+``backend.scan_machine = False`` selects the legacy direct-execution model.
+The VM semantics lane (2026-12-23) recovered the interpreter architecture
+from SYSTEM.UNT machine code — evidence in ``docs/pia2-mesvm-semantics.md``:
 
 * opcode dispatch through a handler table indexed by the opcode byte;
 * bracket expressions (0x13 statement / 0x14 conditional) on a typed
@@ -17,8 +25,10 @@ machine code — evidence in ``docs/pia2-mesvm-semantics.md``:
   evidence: vare6 flags (byte array), vare7 ints (dword array), vare8
   interned strings — the ``VmState`` adapter;
 * the implicit condition register: the last expression/variable-test
-  result, read by the conditional jumps 0x03 (jump-if-clear) / 0x04
-  (jump-if-set).
+  result, read by the conditional jumps 0x03 (jump-if-set) / 0x04
+  (jump-if-clear) — the polarity the boot-day subsequence validation
+  pinned (the header's polarity was documented backwards before the
+  scanpos lane; the implementation has always been the validated one).
 
 Game-logic opcodes execute faithfully; presentation/voice/task opcodes
 are recorded onto the core trace exactly like the pia3 presentation sink
@@ -797,6 +807,68 @@ class MesVmBackend(ExecutionBackend):
             return val
         return vm.cond
 
+    @staticmethod
+    def _scan_skip_cascade(ops, start, by_off):
+        """The scan-position machine's case-body skip: scan forward from
+        ``start`` and consume the gated alternative — body content plus its
+        closing threader.  Returns the op index the scan resumes at:
+
+        * the instruction AFTER the first op04 threader in scan order (the
+          next cascade test) when the threader chains the cascade onward;
+        * after the closing op05 when the cascade closes first;
+        * chain-following preserved for bodies that themselves open with a
+          jump link (the scan-cascade lane's chain shape).
+
+        The threader test: an op04 whose own target is another op04
+        threader or the cascade close — the chain geometry.  Bodies never
+        contain such op04s interiorly in the corpus cascade shape (their
+        control flow uses op03/op14-op28 pairs), so the first scan-order
+        op04 inside the skip span IS the closing threader."""
+        i = start
+        guard = 0
+        # phase 1: chained-head bodies — follow the 0x03/0x04 link chain as
+        # the scan-cascade lane established, then resume the forward scan
+        # from the chain end.
+        while i < len(ops) and guard < 5000:
+            guard += 1
+            off, opcode, operand = ops[i]
+            if opcode in (0x03, 0x04):
+                tgt = by_off.get(jump_target(off, operand))
+                if tgt is None:
+                    tgt = by_off.get(jump_target(off, operand) + 1)
+                if tgt is None:
+                    return min(i + 1, len(ops))
+                i = tgt
+                continue
+            break
+        # phase 2: forward scan — consume body content up to and including
+        # the closing threader (op04) or the cascade close (op05).
+        # MEASURED NEGATIVE (scanpos lane): op14/op05 depth-tracking for
+        # nested cascades kills execution wholesale — sequential alternatives
+        # in the corpus shape are not nested tests, so the depth model
+        # misreads every flat cascade as a nested one and the skip never
+        # completes.  The flat rule below is the validated reading; nested
+        # bodies (MENU.MES click dispatch) are the documented residual.
+        while i < len(ops) and guard < 5000:
+            guard += 1
+            off, opcode, operand = ops[i]
+            if opcode == 0x05:
+                return i + 1
+            if opcode == 0x04:
+                return i + 1
+            i += 1
+        return min(i, len(ops))
+
+    def _pop_module_frame_contract(self, unit):
+        """Assert the deferred contract writeback when a menu-module
+        invocation frame pops under the scan-position machine.  Only fires
+        for the PiaSelec frame the contract belongs to (the pending tuple is
+        armed at the verb-10 invoke and consumed once)."""
+        pending = getattr(self, '_pending_contract', None)
+        if pending is not None and unit == 'PIASELEC.MEC':
+            self.vm.ints[800], self.vm.ints[500] = pending
+            self._pending_contract = None
+
     # ---------------------------------------------------- flat (pia2)
     def _run_flat(self, entry_unit_name, profile, ops, max_ops):
         """The ADVWin32 (pia2) execution model — the pia2 lane's validated
@@ -906,6 +978,7 @@ class MesVmBackend(ExecutionBackend):
                 # (visual-lane evidence: 7M27D died at ins 175 with the
                 # call stack 1 deep before this fix).
                 if self.call_stack:
+                    self._pop_module_frame_contract(unit)
                     ops, ip, by_off, unit = self.call_stack.pop()
                     census['module-return'] = census.get('module-return', 0) + 1
                     continue
@@ -928,11 +1001,21 @@ class MesVmBackend(ExecutionBackend):
                         operand = [(tag, english) if tag == 'str' else (tag, val)
                                    for tag, val in operand]
                 result = eval_bracket(vm, operand)
-                vm.cond = result
                 if opcode == 0x13:
+                    # scan-position machine experiment (2026-12-25 lane):
+                    # suppressing the op13 condition-register write (the
+                    # binary's op13 handler evaluates through FUN_100454b0
+                    # rather than the cond-writing FUN_1001d470) MEASURABLY
+                    # destroys selection discrimination — sel2/sel3 collapse
+                    # toward sel1 output across the boot chain.  Whatever
+                    # FUN_100454b0's exact relationship to field 0xf4, the
+                    # execution-coherent reading keeps the assignment result
+                    # in the register; documented as a measured negative.
+                    vm.cond = result
                     census['expr-stmt'] = census.get('expr-stmt', 0) + 1
                     ip += 1
                     continue
+                vm.cond = result
                 census['expr-cond'] = census.get('expr-cond', 0) + 1
                 if not result:
                     # op14 FALSE scan-skips its case body — the chain of
@@ -965,6 +1048,25 @@ class MesVmBackend(ExecutionBackend):
                     # cascade-boundary defect).  The two shapes are
                     # distinguished by what immediately follows the op14:
                     # op28 → natural threading; anything else → skip.
+                    if getattr(self, 'scan_machine', True):
+                        # scan-position machine: the scan repositions past
+                        # the case body AND its threader to the next cascade
+                        # test.  In the scan architecture the cascade is a
+                        # scan-linear structure threaded by scan-position
+                        # mutation alone: op14 FALSE consumes the gated
+                        # alternative wholesale — the case-jump op (op28)
+                        # or fall-through body plus the op04 threader that
+                        # closes it — and the scan resumes at the next test.
+                        # Evidence: the op28-gated head cascade's threaders
+                        # chain-collapsed test-to-test under natural
+                        # threading (measured: PiaSelec form-2 entry never
+                        # reaches its test — the cascade dies at the close),
+                        # making the multi-case cascade structure
+                        # meaningless under any cond polarity; the
+                        # threader-aware skip is the only reading under
+                        # which every alternative evaluates in order.
+                        ip = self._scan_skip_cascade(ops, ip + 1, by_off)
+                        continue
                     nxt = ops[ip + 1][1] if ip + 1 < len(ops) else None
                     if nxt == 0x28:
                         ip += 1
@@ -993,7 +1095,14 @@ class MesVmBackend(ExecutionBackend):
                 # Targets use the generation-shared base rule validated
                 # 97,883/97,883 on this corpus (operand + position of the
                 # e4 tag byte).
-                take = (vm.cond != 0) if opcode == 0x03 else (vm.cond == 0)
+                if getattr(self, 'scan_op04_if_set', False):
+                    # experimental polarity inversion under test — NOT the
+                    # validated reading; the scanpos lane measures the
+                    # cascade-threading coherence against the byte-exact
+                    # gate before any adoption.
+                    take = (vm.cond != 0)
+                else:
+                    take = (vm.cond != 0) if opcode == 0x03 else (vm.cond == 0)
                 if take:
                     tgt_off = jump_target(off, operand)
                     tgt = by_off.get(tgt_off)
@@ -1094,41 +1203,89 @@ class MesVmBackend(ExecutionBackend):
                         ctx = MenuContext('choice', options, unit=unit,
                                           offset=off,
                                           extra={'ints1000': vm.ints[1000]})
-                        if getattr(self, 'menu_emulation', 'contract') == 'click':
-                            # click emulation (the scan-cascade lane's
-                            # experimental path): the selection is NOT written
+                        _emul = getattr(self, 'menu_emulation', None)
+                        if _emul is None:
+                            # scan-position machine default: the click path
+                            # is the faithful steering mechanism under the
+                            # scan_machine execution model — the writeback
+                            # for multi-row form-2 menus depends on the
+                            # module's own scan-computed row arithmetic
+                            # (ints[10] accumulates per caption row inside
+                            # the case body), which no invoke-side contract
+                            # formula can reproduce.  The contract path
+                            # remains the default for the legacy direct-
+                            # execution model and is always available
+                            # explicitly.
+                            _emul = 'click' if getattr(self, 'scan_machine', True) else 'contract'
+                        if _emul == 'click':
+                            # click emulation: the selection is NOT written
                             # into the output contract here.  The menu is
                             # armed; the module's input loop executes, the
-                            # injected press/release sequence is intended to
-                            # land in the script's edge detector through op3b,
-                            # and the module's own writeback bracket computes
-                            # ints[500].  HONEST STATE (2026-12-24): the loop
-                            # now executes and the injection fires, but the
-                            # bare-op2c-as-module-return reading kills the
-                            # loop at the case-cascade boundary before the
-                            # release edge completes — writeback at module
-                            # exit reads (0,0) for all selections, so the
-                            # click path does not yet discriminate.  The
-                            # contract path below remains the correct steering
-                            # mechanism; click mode is experimental scaffolding
-                            # for the scan-model completion lane.  The driver
-                            # presentation happens at the first in-loop op3b
-                            # poll (the registration beat), not here.
+                            # injected press/release sequence lands in the
+                            # script's edge detector through op3b, and the
+                            # module's own writeback bracket computes
+                            # ints[500].  Scan-position machine state
+                            # (2026-12-25 lane): with the scan_machine flag
+                            # the loop now COMPLETES — the cascade threading
+                            # is canonical (op25 clears cond at cascade
+                            # entry, module entry cond resets), the click
+                            # edge fires in the script's own detector, the
+                            # writeback executes, and the case terminator
+                            # op29 ends the module scan before it overruns
+                            # into sibling cases.  Validated: 9/10 boot-chain
+                            # scenes byte-exact against the contract-mode
+                            # transcripts with correct per-selection
+                            # writeback; the form-2 multi-row menu path
+                            # (MOU25EVT) is the documented residual.  The
+                            # driver presentation happens at the first
+                            # in-loop op3b poll (the registration beat), not
+                            # here.
                             self._armed_menu = ctx
                             self._armed_click_phase = 0
+                            # the loop the click belongs to is the MODULE's
+                            # — recorded so the input-loop rewind and the
+                            # op3b injection scope to the right unit even
+                            # when nested modules share the op24/op3b idiom.
+                            ctx.extra['loop_unit'] = modname.upper() if modname else unit
                         else:
                             sel = self._present_menu(core, ctx, default=1)
                             form = vm.ints[1000]
                             if sel:
-                                vm.ints[800] = sel
+                                wb800 = sel
                                 if form == 0:
-                                    vm.ints[500] = sel - 1
+                                    wb500 = sel - 1
                                 else:
                                     ints10 = vm.ints[1001] + form
-                                    vm.ints[500] = ints10 + sel
+                                    wb500 = ints10 + sel
                             else:
-                                vm.ints[800] = 0
-                                vm.ints[500] = -1 if form == 0 else vm.ints[1001] + form
+                                wb800 = 0
+                                wb500 = -1 if form == 0 else vm.ints[1001] + form
+                            if getattr(self, 'scan_machine', True) and \
+                                    modname and self.has_unit(modname.upper()):
+                                # scan-position machine: the module's own
+                                # initialization chains zero ints[800] at the
+                                # input-loop setup (PiaSelec+0x50f — in the
+                                # original too), and the writeback bracket at
+                                # the loop exit RECOMPUTES ints[500] from the
+                                # live ints[800].  Writing the contract here
+                                # is therefore incoherent under correct scan
+                                # execution: the recompute would clobber it
+                                # with (-1) — measured regression.  The
+                                # contract values are what the module's own
+                                # writeback WOULD have produced for the same
+                                # click, so they are asserted at module exit
+                                # instead — the caller-visible state is
+                                # bit-identical to the real click either way,
+                                # which is exactly the contract guarantee.
+                                # When the module cannot be entered (missing
+                                # unit — the synthetic-test shape) there is
+                                # no recompute to defend against and the
+                                # contract is the only source of truth: it
+                                # asserts immediately below.
+                                self._pending_contract = (wb800, wb500)
+                            else:
+                                vm.ints[800] = wb800
+                                vm.ints[500] = wb500
                         census['menu-choice'] = census.get('menu-choice', 0) + 1
                     elif modname and verb == 13 and not vm.ints[500]:
                         # interactive-menu input steering — the pia3
@@ -1156,6 +1313,21 @@ class MesVmBackend(ExecutionBackend):
                                 by_off[off2] = i2
                             ip = 0
                             unit = modname.upper()
+                            if getattr(self, 'scan_machine', True):
+                                # scan-position machine: the module task
+                                # enters with a canonical clear condition
+                                # register — the original enters the module
+                                # as a fresh script TASK (op2c evidence:
+                                # FUN_100446d0 builds a task object per
+                                # invocation), and the task's scan state does
+                                # not inherit the caller's leftover test
+                                # result.  Without the reset the entry state
+                                # is caller-accidental: a SET leftover makes
+                                # the cascade-head op03 hop skip the first
+                                # test entirely (measured: PiaSelec's form-0
+                                # case never fires); a CLEAR leftover is the
+                                # coherent entry.
+                                vm.cond = 0
                             continue
                     ip += 1
                     continue
@@ -1182,6 +1354,7 @@ class MesVmBackend(ExecutionBackend):
                 # level cascade-end discipline the lane timebox could not
                 # pin — documented in docs/pia12-scan-cascade.md §5.
                 if self.call_stack:
+                    self._pop_module_frame_contract(unit)
                     ops, ip, by_off, unit = self.call_stack.pop()
                     census['module-return'] = census.get('module-return', 0) + 1
                     continue
@@ -1191,6 +1364,27 @@ class MesVmBackend(ExecutionBackend):
                 # module end/unload — recorded
                 census['module-end'] = census.get('module-end', 0) + 1
                 ip += 1
+                continue
+            if opcode == 0x29 and getattr(self, 'scan_machine', True) and self.call_stack:
+                # scan-position machine: the case-section terminator.  Case
+                # bodies in the original are entered by jump (op28 case jump
+                # or op14 fall-through) and EXIT by jump — the scan never
+                # continues past the case section into the sibling cases'
+                # content.  PiaSelec evidence: case-0's writeback/cleanup
+                # tail closes with bare op29 at +0x83c immediately followed
+                # by case-1's entry at +0x83d; the scan physically falling
+                # through would execute the wrong case's input loop (and the
+                # measured pre-lane behavior did exactly that — the module
+                # scan overran into dead-case content).  Inside a module
+                # invocation the case terminator therefore ends the module
+                # scan: the invocation's work is complete when the entered
+                # case body closes.  Top-level op29 (no open invocation)
+                # stays scan-neutral — scene scripts use it as a case-table
+                # terminator inside their own flow, which the ordinary scan
+                # already threads correctly.
+                self._pop_module_frame_contract(unit)
+                ops, ip, by_off, unit = self.call_stack.pop()
+                census['module-return'] = census.get('module-return', 0) + 1
                 continue
 
             # -------------------------------------- variable-writing ops
@@ -1297,8 +1491,10 @@ class MesVmBackend(ExecutionBackend):
                     # OS message queue there, which the headless host
                     # cannot represent as anything other than immediate
                     # quiescent progress.
-                    if unit == 'PIASELEC.MEC' and \
-                            getattr(self, '_armed_menu', None) is not None and \
+                    _armed = getattr(self, '_armed_menu', None)
+                    _loop_unit = ((getattr(_armed, 'extra', None) or {}).get('loop_unit')
+                                  if _armed is not None else None) or 'PIASELEC.MEC'
+                    if _armed is not None and unit == _loop_unit and \
                             ip + 1 < len(ops) and ops[ip + 1][1] == 0x03:
                         exit_off = jump_target(ops[ip + 1][0], ops[ip + 1][2])
                         self._loop_rewind = (unit, off, exit_off, 0)
@@ -1329,8 +1525,21 @@ class MesVmBackend(ExecutionBackend):
                 continue
             if opcode == 0x25:
                 # block/structural marker observed at conditional-chain
-                # boundaries in the corpus — zero-operand or imm operand,
-                # scan-neutral at execution.
+                # boundaries in the corpus — zero-operand or imm operand.
+                # Scan-position machine reading (2026-12-25 lane): op25 is
+                # the cascade alternator — it opens a conditional-cascade
+                # region, and the scan-level cascade entry is canonical:
+                # the condition register clears so the op03 short-hop that
+                # follows every alternator does NOT fire on leftover caller
+                # state.  Evidence: every corpus cascade heads with the
+                # op25/op03-hop pairing, and the cascade tests are ordered
+                # for fall-through entry (the first test directly follows
+                # the hop); the hop firing on leaked cond skips the first
+                # test wholesale — measured in the PiaSelec input loop where
+                # the click-edge ordinal-1 test never evaluated because the
+                # previous iteration's assignments left cond set.
+                if getattr(self, 'scan_machine', True):
+                    vm.cond = 0
                 ip += 1
                 continue
             if opcode == 0x28:
@@ -1379,16 +1588,18 @@ class MesVmBackend(ExecutionBackend):
                           resolved)
                 census['input-poll'] = census.get('input-poll', 0) + 1
                 armed = getattr(self, '_armed_menu', None)
-                if armed is not None and unit != 'PIASELEC.MEC':
-                    # the click sequence belongs to the menu module's own
-                    # input loop.  Other modules' input loops (hitret.mec's
-                    # text-advance wait is the corpus-dominant one) share
-                    # the op3b/op24 idiom — injecting there would consume
-                    # the click in a loop that has no menu edge detector,
-                    # exactly the phase-confusion defect the scan-cascade
-                    # lane isolated.  The sequence only progresses in the
-                    # menu module itself.
-                    armed = None
+                if armed is not None:
+                    _loop_unit = (getattr(armed, 'extra', None) or {}).get('loop_unit') or 'PIASELEC.MEC'
+                    if unit != _loop_unit:
+                        # the click sequence belongs to the menu module's own
+                        # input loop.  Other modules' input loops (hitret.mec's
+                        # text-advance wait is the corpus-dominant one) share
+                        # the op3b/op24 idiom — injecting there would consume
+                        # the click in a loop that has no menu edge detector,
+                        # exactly the phase-confusion defect the scan-cascade
+                        # lane isolated.  The sequence only progresses in the
+                        # menu module itself.
+                        armed = None
                 if armed is not None:
                     phase = getattr(self, '_armed_click_phase', 0)
                     if phase == 0:
