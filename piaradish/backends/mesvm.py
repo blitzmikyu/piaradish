@@ -1095,14 +1095,12 @@ class MesVmBackend(ExecutionBackend):
                 # Targets use the generation-shared base rule validated
                 # 97,883/97,883 on this corpus (operand + position of the
                 # e4 tag byte).
-                if getattr(self, 'scan_op04_if_set', False):
-                    # experimental polarity inversion under test — NOT the
-                    # validated reading; the scanpos lane measures the
-                    # cascade-threading coherence against the byte-exact
-                    # gate before any adoption.
-                    take = (vm.cond != 0)
-                else:
-                    take = (vm.cond != 0) if opcode == 0x03 else (vm.cond == 0)
+                # scanpos-lane measured negative: the polarity inversion
+                # experiment (op04 jump-if-set) produced catastrophic
+                # over-execution — 2-3x instruction counts, transcripts
+                # multiplied — and is wrong by definition.  The validated
+                # polarity stands exactly as implemented.
+                take = (vm.cond != 0) if opcode == 0x03 else (vm.cond == 0)
                 if take:
                     tgt_off = jump_target(off, operand)
                     tgt = by_off.get(tgt_off)
